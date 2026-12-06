@@ -1,0 +1,1458 @@
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace BotRuntime;
+
+// 隔離したGitと偽の判断だけで、共通Runtimeと外部カタログの契約を確認する。実Botと実モデルは使わない。
+static class RuntimeSelfTest
+{
+    private static readonly UTF8Encoding Utf8 = new(false);
+
+    public static async Task RunAsync()
+    {
+        await TestIdentityAndConflictAsync();
+        await TestDecisionLifecycleAsync();
+        await TestImpressionAndPartialMemoryAsync();
+        await TestBoundariesAsync();
+        await TestViewAndFetchAsync();
+        await TestResultEdgesAsync();
+        await TestPublicationEdgesAsync();
+        await TestLocksAndWorktreesAsync();
+        await TestFreshRootAsync();
+        await TestFollowUpJudgmentAsync();
+        await TestResultSurvivesPremiseChangeAsync();
+        await TestDeliveryRetryAsync();
+        await TestDecisionRequestSeparatesPublicationAsync();
+        await TestRecoverKeepsNewerResultAsync();
+        await TestCurrentResultFailureResumesAsync();
+        await TestNextHandoffStopsWhenPremiseChangesAsync();
+        await TestUninspectedWriteStopsAsync();
+        await TestPolicySnapshotStopsNextHandoffAsync();
+        await TestAgentOutputIsNotRepairedAsync();
+        await TestOwnMemoryUpdateAllowsNextHandoffAsync();
+        await TestRecoverKeepsResultMismatchAsync();
+        await TestCatalogLoadAndResolutionAsync();
+        await TestSubmoduleGitlinkCompatibilityAsync();
+        await TestDecisionPromptStatesRequiredFieldsAsync();
+    }
+
+    private static async Task TestIdentityAndConflictAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("v01");
+        var first = await fx.AcceptAsync("task-advisor", "production", "room", "same text", "src-1");
+        var again = await fx.AcceptAsync("task-advisor", "production", "room", "same text", "src-1");
+        Expect(Kind(first) == "blocked" && Code(first) == "decision_required", "first accept did not ask for a decision");
+        Expect(Str(first, "intake_id") == Str(again, "intake_id"), "same source and text changed the intake id");
+        var otherBot = await fx.AcceptAsync("digest-advisor", "production", "room", "same text", "src-1");
+        var otherEnv = await fx.AcceptAsync("task-advisor", "evaluation", "room", "same text", "src-1");
+        var otherScope = await fx.AcceptAsync("task-advisor", "production", "other-room", "same text", "src-1");
+        Expect(Distinct(Str(first, "intake_id"), Str(otherBot, "intake_id"), Str(otherEnv, "intake_id"), Str(otherScope, "intake_id")), "bot, environment, or scope reused an intake");
+        var conflict = await fx.AcceptAsync("task-advisor", "production", "room", "different text", "src-1");
+        Expect(Code(conflict) == "source_conflict", "different text was merged into the same intake");
+        Expect(File.Exists(Path.Combine(fx.DataRoot, "evidence", Hashing.Sha256("different text") + ".txt")), "conflicting text was not preserved");
+        var saved = await File.ReadAllTextAsync(Path.Combine(fx.DataRoot, "intakes", Str(first, "intake_id") + ".json"), Utf8);
+        Expect(saved.Contains(Hashing.Sha256("same text"), StringComparison.Ordinal), "original intake text was replaced");
+        var original = "same line\r\n";
+        var crlf = await fx.AcceptAsync("task-advisor", "production", "room", original, "crlf-1");
+        var preserved = await File.ReadAllTextAsync(Path.Combine(fx.DataRoot, "evidence", Hashing.Sha256(original) + ".txt"), Utf8);
+        Expect(preserved == original && fx.Load(Str(crlf, "intake_id")).Text == original, "intake text was normalized before preservation");
+        var lf = await fx.AcceptAsync("task-advisor", "production", "room", "same line\n", "crlf-1");
+        Expect(Code(lf) == "source_conflict", "normalized text replaced the original intake");
+        var escaped = await ThrowsAsync(() => fx.Host.ResumeAsync("../escape"));
+        Expect(escaped.Code == "invalid_id", "path-like intake id was accepted");
+        Expect(!File.Exists(Path.Combine(Directory.GetParent(fx.Root)!.FullName, "escape")), "invalid id wrote outside the data root");
+    }
+
+    private static async Task TestDecisionLifecycleAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("life");
+        var before = await fx.CommitCountAsync();
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "hello", "life-1");
+        var decision = Decision(accepted, "complete", [], ("fetch", "x-fetch", XFetchArgs()));
+        var handed = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), decision);
+        Expect(Kind(handed) == "execute_operation", "published decision did not hand off one operation");
+        Expect(Str(handed, "capability_id") == "x-fetch", "handed capability changed");
+        var operationId = Str(handed, "operation_id");
+        var after = await fx.CommitCountAsync();
+        var resumed = await fx.Host.ResumeAsync(Str(accepted, "intake_id"));
+        Expect(Kind(resumed) == "blocked" && Code(resumed) == "handoff_unconfirmed", "resume replayed an executed handoff");
+        Expect(resumed["arguments"] is null && resumed["body"] is null, "unconfirmed handoff included execution arguments");
+        var retried = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), decision);
+        Expect(Kind(retried) != "execute_operation", "same decision minted another handoff");
+        Expect(await fx.CommitCountAsync() == after, "same decision published again");
+        var state = fx.Load(Str(accepted, "intake_id"));
+        Expect(state.Operations.Count == 1 && state.Operations[0].OperationId == operationId, "same decision created another operation id");
+        var changed = Decision(accepted, "complete", [], ("other", "x-fetch", XFetchArgs()));
+        var conflict = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), changed);
+        Expect(Code(conflict) == "decision_conflict", "different decision output was accepted");
+        Expect(fx.Load(Str(accepted, "intake_id")).Operations.Count == 1, "conflicting decision added an operation");
+        Expect(await fx.CommitCountAsync() == after && after == before + 1, "decision publication count drifted");
+        var rawHash = Hashing.Sha256(decision);
+        Expect(File.Exists(Path.Combine(fx.DataRoot, "decisions", rawHash + ".json")), "decision raw json was not preserved");
+        Expect((await fx.ShowAsync("runtime/evidence/decisions/" + rawHash + ".json")).Contains("fixture", StringComparison.Ordinal), "adopted decision raw json was not published");
+
+        var ordered = await fx.AcceptAsync("x-post-watcher", "production", "thread", "order", "order-1");
+        var forward = Decision(ordered, "complete", [], ("one", "x-fetch", XFetchArgs("1")), ("two", "x-fetch", XFetchArgs("2")));
+        var reverse = Decision(ordered, "complete", [], ("two", "x-fetch", XFetchArgs("2")), ("one", "x-fetch", XFetchArgs("1")));
+        var handedOrder = await fx.Host.SubmitDecisionAsync(Str(ordered, "intake_id"), forward);
+        Expect(Kind(handedOrder) == "execute_operation" && Str(handedOrder, "capability_id") == "x-fetch", "ordered decision did not hand off the first operation");
+        var reversed = await fx.Host.SubmitDecisionAsync(Str(ordered, "intake_id"), reverse);
+        Expect(Code(reversed) == "decision_conflict", "reordered operations were treated as the same decision");
+        Expect(fx.Load(Str(ordered, "intake_id")).Operations.Count == 2, "reordered decision replaced the operation plan");
+
+        var reasoned = await fx.AcceptAsync("x-post-watcher", "production", "thread", "reason", "reason-1");
+        var basis = Decision(reasoned, "complete", [], ("fetch", "x-fetch", XFetchArgs()));
+        var altered = JsonHelp.ParseObject(basis);
+        altered["reason"] = "別の根拠";
+        var firstReason = await fx.Host.SubmitDecisionAsync(Str(reasoned, "intake_id"), basis);
+        Expect(Kind(firstReason) == "execute_operation", "decision with a reason was not handed off");
+        var otherReason = await fx.Host.SubmitDecisionAsync(Str(reasoned, "intake_id"), altered.ToJsonString());
+        Expect(Code(otherReason) == "decision_conflict", "a different reason was treated as the same decision");
+        Expect(File.Exists(Path.Combine(fx.DataRoot, "decisions", Hashing.Sha256(altered.ToJsonString()) + ".json")), "conflicting decision raw json was discarded");
+    }
+
+    private static async Task TestImpressionAndPartialMemoryAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("memory");
+        var taskBot = await fx.AcceptAsync("task-advisor", "production", "room", "partial", "task-1");
+        var taskDecision = Decision(taskBot, "complete", [Update("task-progress", "回答済み: 済", "回答済み: 反映")]);
+        var savedTask = await fx.Host.SubmitDecisionAsync(Str(taskBot, "intake_id"), taskDecision);
+        Expect(Kind(savedTask) == "finished" && Str(savedTask, "reason") == "memory_saved", "task partial answer did not finish as memory only");
+        var taskText = await fx.ShowAsync(fx.Catalog.GetResource("task-progress").RelativePath);
+        Expect(taskText.Contains("回答済み: 反映", StringComparison.Ordinal) && taskText.Contains("未回答: 未回答印", StringComparison.Ordinal), "partial answer changed an untouched line");
+        var resumed = await fx.Host.ResumeAsync(Str(taskBot, "intake_id"));
+        Expect(Kind(resumed) == "finished", "memory-only intake asked for another decision");
+
+        var digest = await fx.AcceptAsync("digest-advisor", "production", "thread", "impression", "digest-1");
+        var impression = Decision(digest, "complete", [Update("shared-profile", "関心: 安定", "関心: 印象")]);
+        var savedDigest = await fx.Host.SubmitDecisionAsync(Str(digest, "intake_id"), impression);
+        Expect(Kind(savedDigest) == "finished" && Str(savedDigest, "reason") == "memory_saved", "impression-only decision continued");
+        Expect((await fx.ShowAsync(fx.Catalog.GetResource("shared-profile").RelativePath)).Contains("関心: 印象", StringComparison.Ordinal), "impression was not published");
+    }
+
+    private static async Task TestBoundariesAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("bound");
+        var unknownCapDenied = await fx.AcceptAsync("digest-advisor", "production", "thread", "retired capability", "retired-1");
+        var rejectedLegacy = await fx.Host.SubmitDecisionAsync(Str(unknownCapDenied, "intake_id"), Decision(unknownCapDenied, "complete", [], ("fetch", "news-fetch", new JsonObject())));
+        Expect(Code(rejectedLegacy) == "capability_forbidden", "digest-advisor was allowed to invoke unregistered capability");
+        var x = await fx.AcceptAsync("x-post-watcher", "production", "thread", "no hatena", "x-1");
+        var hatena = Decision(x, "complete", [], ("save", "hatena-save", new JsonObject()));
+        var denied = await fx.Host.SubmitDecisionAsync(Str(x, "intake_id"), hatena);
+        Expect(Code(denied) == "capability_forbidden", "x bot was allowed to save to hatena");
+        var digest = await fx.AcceptAsync("digest-advisor", "production", "thread", "hatena args", "hatena-1");
+        var missingUrl = Decision(digest, "complete", [], ("save", "hatena-save", new JsonObject()));
+        var rejectedSave = await fx.Host.SubmitDecisionAsync(Str(digest, "intake_id"), missingUrl);
+        Expect(Code(rejectedSave) == "argument_required", "hatena save without a url was handed off");
+        var memory = Decision(x, "complete", [Update("task-progress", "回答済み: 済", "回答済み: 侵害")]);
+        var forbidden = await fx.Host.SubmitDecisionAsync(Str(x, "intake_id"), memory);
+        Expect(Code(forbidden) == "memory_forbidden", "x bot wrote task progress");
+        Expect(!(await fx.ShowAsync(fx.Catalog.GetResource("task-progress").RelativePath)).Contains("侵害", StringComparison.Ordinal), "forbidden memory was published");
+
+        var taskArgs = await fx.AcceptAsync("task-advisor", "production", "room", "notion args", "notion-args-1");
+        Expect(Code(await fx.Host.SubmitDecisionAsync(Str(taskArgs, "intake_id"), Decision(taskArgs, "complete", [], ("fetch", "notion-fetch", new JsonObject())))) == "argument_required",
+            "notion-fetch without target was handed off");
+        foreach (var (tag, args) in new (string, JsonObject)[]
+        {
+            ("empty", new JsonObject()),
+            ("bad-kind", new JsonObject { ["kind"] = "timeline", ["query"] = "Codex" }),
+            ("search-no-query", new JsonObject { ["kind"] = "search" }),
+            ("bookmarks-no-range", new JsonObject { ["kind"] = "bookmarks" }),
+            ("likes-no-range", new JsonObject { ["kind"] = "likes" })
+        })
+        {
+            var invalidX = await fx.AcceptAsync("x-post-watcher", "production", "thread", "x args " + tag, "x-args-" + tag);
+            Expect(Code(await fx.Host.SubmitDecisionAsync(Str(invalidX, "intake_id"), Decision(invalidX, "complete", [], ("fetch", "x-fetch", args)))) == "argument_required",
+                "invalid x-fetch accepted: " + tag);
+        }
+        foreach (var (tag, args) in new (string, JsonObject)[]
+        {
+            ("search", new JsonObject { ["kind"] = "search", ["query"] = "Codex" }),
+            ("bookmarks", new JsonObject { ["kind"] = "bookmarks", ["range"] = "直近20件" }),
+            ("likes", new JsonObject { ["kind"] = "likes", ["range"] = "過去3日" })
+        })
+        {
+            var validX = await fx.AcceptAsync("x-post-watcher", "production", "thread", "valid x " + tag, "x-valid-" + tag);
+            var handedValid = await fx.Host.SubmitDecisionAsync(Str(validX, "intake_id"), Decision(validX, "complete", [], ("fetch", "x-fetch", args)));
+            Expect(Kind(handedValid) == "execute_operation" && Str(handedValid, "capability_id") == "x-fetch",
+                "valid x-fetch rejected: " + tag);
+        }
+    }
+
+    private static async Task TestViewAndFetchAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("view");
+        var before = await fx.CommitCountAsync();
+        var view = await fx.Host.AcceptAsync(fx.Request("task-advisor", "production", "task-progress", "registered_view", "view text", "view-1", null));
+        Expect(Kind(view) == "display_view" && Str(view, "body").Contains("未回答: 未回答印", StringComparison.Ordinal), "registered view did not show the published file");
+        Expect(await fx.CommitCountAsync() == before, "registered view created a commit");
+        var fetch = await fx.Host.AcceptAsync(fx.Request("x-post-watcher", "production", "route", "registered_fetch", """{"kind":"bookmarks","range":"直近20件"}""", "fetch-1", "x-fetch"));
+        Expect(Kind(fetch) == "execute_operation" && Str(fetch, "origin") == "registered_route" && Str(fetch, "capability_id") == "x-fetch", "registered fetch did not stay mechanical");
+        var emptyRegisteredFetch = await fx.Host.AcceptAsync(fx.Request("x-post-watcher", "production", "route", "registered_fetch", "fetch", "fetch-empty", "x-fetch"));
+        Expect(Code(emptyRegisteredFetch) == "argument_required", "empty registered_fetch x-fetch was allowed");
+        var retiredCapFetch = await fx.Host.AcceptAsync(fx.Request("digest-advisor", "production", "route", "registered_fetch", "fetch", "fetch-retired", "news-fetch"));
+        Expect(Code(retiredCapFetch) == "capability_forbidden", "unregistered capability was allowed in registered_fetch");
+        var native = await fx.Host.AcceptAsync(fx.Request("digest-advisor", "production", "route", "registered_fetch", "fetch", "fetch-2", "native-reply"));
+        Expect(Code(native) == "capability_forbidden", "registered fetch handed off a native reply");
+        var write = await fx.Host.AcceptAsync(fx.Request("digest-advisor", "production", "route", "registered_fetch", "save", "fetch-3", "hatena-save"));
+        Expect(Code(write) == "capability_forbidden" && Kind(write) != "execute_operation", "registered fetch handed off a write");
+        var question = await fx.Host.AcceptAsync(fx.Request("task-advisor", "production", "route", "registered_fetch", "ask", "fetch-4", "notion-question"));
+        Expect(Code(question) == "capability_forbidden", "registered fetch handed off a question write");
+        var other = Path.Combine(fx.Root, "other.git");
+        await GitProcess.RequiredAsync(fx.Root, "init", "--bare", "-b", "main", other);
+        var mismatched = new RuntimeHost(fx.Catalog, fx.DataRoot, other, "main");
+        var wrongRemote = await mismatched.AcceptAsync(fx.Request("task-advisor", "production", "task-progress", "registered_view", "other", "view-other", null));
+        Expect(Code(wrongRemote) == "remote_mismatch", "a different remote reused the cached publication");
+        await fx.PushFileAsync("bots/digest-advisor/state.md", "");
+        var missing = await fx.Host.AcceptAsync(fx.Request("digest-advisor", "production", "digest-state", "registered_view", "missing", "view-2", null));
+        Expect(Code(missing) == "read_failed", "missing registered view fell back to another body");
+    }
+
+    private static async Task TestResultEdgesAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("result");
+        var zero = await fx.DriveToExecuteAsync("x-post-watcher", "zero", "zero-1", ("fetch", "x-fetch", XFetchArgs()));
+        var done = await fx.ResultAsync(zero.IntakeId, zero.Action, "succeeded", "[]");
+        Expect(Kind(done) == "finished" && Str(done, "reason") == "completed", "zero items was treated as failure");
+        Expect(fx.Load(zero.IntakeId).Operations[0].ResultStatus == "succeeded", "zero-item success was rewritten");
+        var raw = ResultJson(zero.Action, "succeeded", "[]", fx.NamespaceName, "production");
+        var rawText = await fx.ShowAsync("runtime/evidence/results/" + Str(zero.Action, "operation_id") + "/" + Hashing.Sha256(raw) + ".json");
+        Expect(rawText.Contains("\"status\":\"succeeded\"", StringComparison.Ordinal) || rawText.Contains("\"status\": \"succeeded\"", StringComparison.Ordinal), "raw result was not published");
+        var referenced = ResultJson(zero.Action, "succeeded", "[]", fx.NamespaceName, "production", "ref-2");
+        var differentRef = await fx.Host.ReturnResultAsync(zero.IntakeId, Str(zero.Action, "operation_id"), referenced);
+        Expect(Code(differentRef) == "result_conflict", "a different external reference was treated as the same result");
+
+        var many = await fx.DriveToExecuteAsync("task-advisor", "chain", "chain-1",
+            ("read", "notion-fetch", NotionFetchArgs("1")),
+            ("read2", "notion-fetch", NotionFetchArgs("2")),
+            ("reply", "native-reply", new JsonObject { ["body"] = "回答です" }));
+        var first = await fx.ResultAsync(many.IntakeId, many.Action, "succeeded", "items=1");
+        Expect(Kind(first) == "execute_operation" && Str(first, "capability_id") == "notion-fetch", "successful result did not hand off the next operation once");
+        var commits = await fx.CommitCountAsync();
+        var same = await fx.ResultAsync(many.IntakeId, many.Action, "succeeded", "items=1");
+        Expect(Kind(same) != "execute_operation", "identical result handed off again");
+        Expect(await fx.CommitCountAsync() == commits, "identical result added a success publication");
+        var rawDir = Path.Combine(fx.DataRoot, "results", Str(many.Action, "operation_id"));
+        var conflict = await fx.ResultAsync(many.IntakeId, many.Action, "succeeded", "items=2");
+        Expect(Code(conflict) == "result_conflict", "different result was applied as success");
+        Expect(Directory.GetFiles(rawDir).Length >= 2, "conflicting raw result was discarded");
+        Expect(fx.Load(many.IntakeId).Operations[0].ResultStatus == "succeeded", "conflict rewrote the recorded success");
+
+        var mismatch = await fx.DriveToExecuteAsync("x-post-watcher", "env", "env-1", ("fetch", "x-fetch", XFetchArgs("1")));
+        var wrong = ResultJson(mismatch.Action, "succeeded", "ok", fx.NamespaceName, "evaluation");
+        var rejected = await fx.Host.ReturnResultAsync(mismatch.IntakeId, Str(mismatch.Action, "operation_id"), wrong);
+        Expect(Code(rejected) == "environment_mismatch", "mismatched environment was accepted");
+        Expect(Directory.GetFiles(Path.Combine(fx.DataRoot, "results", Str(mismatch.Action, "operation_id"))).Length == 1, "mismatched raw result was not preserved");
+        Expect(fx.Load(mismatch.IntakeId).Operations[0].ResultStatus is null, "mismatched result was marked succeeded");
+
+        var stopped = await fx.DriveToExecuteAsync("task-advisor", "stop", "stop-1",
+            ("read", "notion-fetch", NotionFetchArgs("1")),
+            ("read2", "notion-fetch", NotionFetchArgs("2")));
+        var next = await fx.ResultAsync(stopped.IntakeId, stopped.Action, "succeeded", "ok");
+        var failed = await fx.ResultAsync(stopped.IntakeId, next, "failed", "down");
+        Expect(Code(failed) == "operation_failed", "failed operation continued");
+        var stoppedState = fx.Load(stopped.IntakeId);
+        Expect(stoppedState.Operations[0].ResultStatus == "succeeded" && stoppedState.Operations[1].ResultStatus == "failed", "earlier success was dropped");
+        Expect(stoppedState.Operations.All(item => item.State != "handed_off"), "later operation was handed off after failure");
+        var unavailable = await fx.DriveToExecuteAsync("task-advisor", "unavailable", "un-1",
+            ("fetch", "notion-fetch", NotionFetchArgs()),
+            ("ask", "notion-question", new JsonObject { ["target"] = "課題", ["question"] = "確認" }));
+        var held = await fx.ResultAsync(unavailable.IntakeId, unavailable.Action, "unavailable", "");
+        Expect(Code(held) == "operation_unavailable", "unavailable operation continued");
+        var unknown = await fx.DriveToExecuteAsync("x-post-watcher", "unknown", "unk-1",
+            ("fetch", "x-fetch", XFetchArgs()),
+            ("reply", "native-reply", new JsonObject { ["body"] = "見送り" }));
+        var unknownResult = await fx.ResultAsync(unknown.IntakeId, unknown.Action, "unknown", "");
+        Expect(Code(unknownResult) == "operation_unknown", "unknown operation continued");
+    }
+
+    private static async Task TestPublicationEdgesAsync()
+    {
+        await using var replyFx = await Fixture.CreateAsync("reply");
+        var presented = await replyFx.DriveToExecuteAsync("digest-advisor", "reply", "reply-1", ("reply", "native-reply", new JsonObject { ["body"] = "一度だけ" }));
+        Expect(Kind(presented.Action) == "present_native_reply" && Str(presented.Action, "body") == "一度だけ", "native reply was not presented once");
+        var quiet = await replyFx.Host.ResumeAsync(presented.IntakeId);
+        Expect(Kind(quiet) == "finished" && Str(quiet, "reason") == "reply_unconfirmed" && quiet["body"] is null, "resume presented the reply again");
+        var newer = await replyFx.AcceptAsync("digest-advisor", "production", "thread", "next", "reply-2");
+        Expect(Code(newer) == "decision_required", "unconfirmed reply blocked a new intake");
+        var bodyHash = Hashing.Sha256("一度だけ");
+        var evidence = new JsonObject { ["operation_id"] = Str(presented.Action, "operation_id"), ["body_sha256"] = bodyHash, ["statement"] = "shown" }.ToJsonString();
+        var recorded = await replyFx.Host.RecordDeliveryAsync(Str(presented.Action, "operation_id"), evidence);
+        Expect(Kind(recorded) == "finished" && Str(recorded, "reason") == "delivery_recorded", "delivery evidence was rejected");
+        Expect(replyFx.Load(presented.IntakeId).Operations.Count(item => item.CapabilityId == "native-reply") == 1, "delivery minted another reply");
+        var again = await replyFx.Host.RecordDeliveryAsync(Str(presented.Action, "operation_id"), evidence);
+        Expect(Str(again, "reason") == "delivery_already_recorded", "same delivery evidence was published as a new reply");
+        Expect(Kind(await replyFx.Host.ResumeAsync(presented.IntakeId)) != "present_native_reply", "recorded reply was presented again");
+        var freshDelivery = new RuntimeHost(replyFx.Catalog, Path.Combine(replyFx.Root, "fresh-delivery"), replyFx.Remote, "main");
+        var fromGit = await freshDelivery.RecordDeliveryAsync(Str(presented.Action, "operation_id"), evidence);
+        Expect(Str(fromGit, "reason") == "delivery_already_recorded", "fresh data root could not resolve the published reply");
+
+        await TestHookOnceAsync();
+        await TestRebaselineAsync();
+        await TestRebaselineLimitAsync();
+        await TestPremiseAsync();
+        await TestUnpublishedHistoryAsync();
+        await TestLostPushResponseAsync();
+    }
+
+    private static async Task TestHookOnceAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("v05");
+        fx.InstallFailOnceHook();
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "hook decision", "hook-d");
+        await File.WriteAllTextAsync(Path.Combine(fx.Remote, "fail-once"), "1", Utf8);
+        var blocked = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete", [], ("fetch", "x-fetch", XFetchArgs())));
+        Expect(Kind(blocked) == "blocked" && Code(blocked) == "publication_blocked", "decision push was not stopped by the pre-receive hook");
+        var planned = fx.Load(Str(accepted, "intake_id")).Operations[0];
+        var early = new JsonObject { ["operation_id"] = planned.OperationId, ["capability_id"] = planned.CapabilityId, ["arguments"] = JsonHelp.CloneObject(planned.Arguments) };
+        var tooSoon = await fx.Host.ReturnResultAsync(Str(accepted, "intake_id"), planned.OperationId, ResultJson(early, "succeeded", "early", fx.NamespaceName, "production"));
+        Expect(Code(tooSoon) == "result_not_handed_off", "a result was applied before handoff");
+        var recovered = await fx.Host.RecoverPublicationAsync(fx.Load(Str(accepted, "intake_id")).Transactions[^1].TransactionId);
+        Expect(Code(recovered) == "publication_recovered" && Kind(recovered) != "execute_operation", "decision recovery reissued the operation");
+        var resumed = await fx.Host.ResumeAsync(Str(accepted, "intake_id"));
+        Expect(Code(resumed) == "handoff_unconfirmed" && Str(resumed, "operation_id") == planned.OperationId, "current decision failure did not resume as an unconfirmed handoff");
+
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "hook result", "hook-r", ("fetch", "x-fetch", XFetchArgs()));
+        await File.WriteAllTextAsync(Path.Combine(fx.Remote, "fail-once"), "1", Utf8);
+        var result = ResultJson(driven.Action, "succeeded", "external-ok", fx.NamespaceName, "production");
+        var failed = await fx.Host.ReturnResultAsync(driven.IntakeId, Str(driven.Action, "operation_id"), result);
+        Expect(Code(failed) == "publication_blocked", "result push failure was treated as success");
+        Expect(File.Exists(Path.Combine(fx.DataRoot, "results", Str(driven.Action, "operation_id"), Hashing.Sha256(result) + ".json")), "raw result was not preserved");
+        var before = await fx.CommitCountAsync();
+        var transactionId = TransactionId(fx, driven.IntakeId, "result-" + Str(driven.Action, "operation_id"));
+        var again = await fx.Host.RecoverPublicationAsync(transactionId);
+        Expect(Code(again) == "publication_recovered" && Kind(again) != "execute_operation", "result recovery reexecuted the external operation");
+        var after = await fx.CommitCountAsync();
+        Expect(after == before + 1, "recovery did not publish the preserved result");
+        var adopted = await fx.Host.RecoverPublicationAsync(transactionId);
+        Expect(Code(adopted) == "publication_recovered" && await fx.CommitCountAsync() == after, "adopting a published result added another commit");
+        Expect((await fx.ShowAsync("runtime/publications/" + transactionId + ".json")).Contains(transactionId, StringComparison.Ordinal), "published result transaction is missing");
+    }
+
+    private static async Task TestRebaselineAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("v06");
+        string? unrelated = null;
+        fx.Host.BeforePush = async () => unrelated = await fx.PushFileAsync("notes/unrelated.txt", "other bot\n");
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "rebaseline", "reb-1", ("profile", "shared-profile", "関心: 安定", "関心: 回復後"), ("fetch", "x-fetch", XFetchArgs("one")));
+        Expect(Kind(driven.Action) == "execute_operation", "single rebaseline did not finish the original handoff");
+        Expect(unrelated is not null, "unrelated publication did not happen");
+        var head = await GitProcess.RequiredAsync(fx.Remote, "rev-parse", "main");
+        var parent = await GitProcess.RequiredAsync(fx.Remote, "rev-parse", "main^");
+        Expect(parent == unrelated, "rebaseline overwrote the unrelated commit");
+        var transactionId = fx.Load(driven.IntakeId).Transactions[^1].TransactionId;
+        var recovered = await GitProcess.RequiredAsync(Path.Combine(fx.DataRoot, "cache"), "for-each-ref", "--format=%(objectname)", "refs/bot-runtime/recovery-commits/" + transactionId);
+        Expect(recovered.Length > 0 && recovered != head, "recovery ref did not keep the original commit");
+        Expect((await fx.ShowAsync("notes/unrelated.txt")).Contains("other bot", StringComparison.Ordinal), "unrelated file disappeared");
+        Expect((await fx.ShowAsync(fx.Catalog.GetResource("shared-profile").RelativePath)).Contains("関心: 回復後", StringComparison.Ordinal), "memory update was lost during rebaseline");
+        var replay = await fx.Host.ResumeAsync(driven.IntakeId);
+        Expect(Code(replay) == "handoff_unconfirmed", "rebaseline repeated the external operation");
+    }
+
+    private static async Task TestRebaselineLimitAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("limit");
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "limit", "limit-1");
+        var decision = Decision(accepted, "complete", [], ("fetch", "x-fetch", XFetchArgs()));
+        var transactionId = "tx_" + Hashing.Short(Str(accepted, "intake_id") + "\ndecision\n" + Str(accepted, "decision_request_id") + "\n" + DecisionInspect.Hash(JsonHelp.ParseObject(decision)));
+        var path = Path.Combine(fx.DataRoot, "transactions", transactionId, "rebaseline.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, "1", Utf8);
+        fx.Host.BeforePush = async () =>
+        {
+            await fx.PushFileAsync("notes/limit.txt", "kept\n");
+            fx.InstallFailOnceHook();
+            File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "");
+        };
+        var blocked = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), decision);
+        Expect(Code(blocked) == "publication_blocked", "second push should have failed");
+        fx.Host.BeforePush = null;
+        await fx.PushFileAsync("notes/later.txt", "more work\n");
+        var recovered = await fx.Host.RecoverPublicationAsync(transactionId);
+        Expect(Kind(recovered) != "execute_operation", "recovery handed off an operation");
+        Expect((await GitProcess.RunAsync(fx.Remote, "cat-file", "-e", "main:runtime/publications/" + transactionId + ".json")).Code == 0,
+            "explicit publication did not recover after a second upstream push");
+        Expect((await fx.ShowAsync("notes/limit.txt")).Contains("kept", StringComparison.Ordinal), "limit handling removed the other commit");
+    }
+
+    private static async Task TestPremiseAsync()
+    {
+        await using var changed = await Fixture.CreateAsync("v07a");
+        var accepted = await changed.AcceptAsync("x-post-watcher", "production", "thread", "premise", "pre-1");
+        await changed.PushFileAsync(changed.Catalog.GetResource("shared-profile").RelativePath, "# profile\n関心: 変更\n");
+        var blocked = await changed.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete", [], ("fetch", "x-fetch", XFetchArgs())));
+        Expect(Code(blocked) == "premise_changed" && Kind(blocked) != "execute_operation", "read set change still handed off: " + blocked.ToJsonString());
+
+        await using var raced = await Fixture.CreateAsync("v07b");
+        raced.Host.BeforePush = async () => await raced.PushFileAsync(raced.Catalog.GetResource("shared-profile").RelativePath, "# profile\n関心: 競合\n");
+        var started = await raced.AcceptAsync("x-post-watcher", "production", "thread", "race", "pre-2");
+        var failed = await raced.Host.SubmitDecisionAsync(Str(started, "intake_id"), Decision(started, "complete", [], ("fetch", "x-fetch", XFetchArgs())));
+        Expect(Code(failed) == "premise_changed", "post-commit premise change was ignored");
+        var transactionId = raced.Load(Str(started, "intake_id")).Transactions[^1].TransactionId;
+        raced.Host.BeforePush = null;
+        var recovered = await ThrowsAsync(() => raced.Host.RecoverPublicationAsync(transactionId));
+        Expect(recovered.Code == "premise_changed", "recovery pushed a stale premise");
+        var remote = await GitProcess.RunAsync(raced.Remote, "cat-file", "-e", "main:runtime/publications/" + transactionId + ".json");
+        Expect(remote.Code != 0, "stale transaction reached the remote");
+    }
+
+    private static async Task TestUnpublishedHistoryAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("v08");
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "dirty", "dirty-1");
+        var intakeId = Str(accepted, "intake_id");
+        var worktree = Path.Combine(fx.DataRoot, "worktrees", intakeId);
+        await GitProcess.RequiredAsync(Path.Combine(fx.DataRoot, "cache"), "worktree", "add", "--detach", worktree, "origin/main");
+        await File.WriteAllTextAsync(Path.Combine(worktree, "notes-local.txt"), "local only\n", Utf8);
+        await GitProcess.RequiredAsync(worktree, "add", "--", "notes-local.txt");
+        await GitProcess.RequiredAsync(worktree, "commit", "-m", "unrelated local");
+        var before = await fx.CommitCountAsync();
+        var blocked = await fx.Host.SubmitDecisionAsync(intakeId, Decision(accepted, "complete", [], ("fetch", "x-fetch", XFetchArgs())));
+        Expect(Code(blocked) == "unpublished_history", "unrelated unpublished commit was published");
+        Expect(await fx.CommitCountAsync() == before, "rejected publication changed the remote");
+    }
+
+    private static async Task TestLostPushResponseAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("v15");
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "lost", "lost-1", ("fetch", "x-fetch", XFetchArgs()));
+        var count = await fx.CommitCountAsync();
+        var transactionId = fx.Load(driven.IntakeId).Transactions[^1].TransactionId;
+        var recovered = await fx.Host.RecoverPublicationAsync(transactionId);
+        Expect(Code(recovered) == "publication_recovered" && Kind(recovered) != "execute_operation", "lost response recovery reissued the operation");
+        Expect(await fx.CommitCountAsync() == count, "adopting the remote transaction added a commit");
+    }
+
+    private static async Task TestLocksAndWorktreesAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("lock");
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "locked", "lock-1");
+        using (new ExclusiveLock(Path.Combine(fx.DataRoot, "locks", "publish.lock")))
+        {
+            var blocked = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete", [], ("fetch", "x-fetch", XFetchArgs())));
+            Expect(Code(blocked) == "lock_held", "publish lock was stolen");
+        }
+        Expect(File.Exists(Path.Combine(fx.DataRoot, "evidence", Hashing.Sha256("locked") + ".txt")), "locked submit dropped preserved text");
+        var key = string.Join('\n', fx.NamespaceName, "production", "x-post-watcher", "thread", "message", "lock-2");
+        using (new ExclusiveLock(Path.Combine(fx.DataRoot, "locks", "source-" + Hashing.Short(key) + ".lock")))
+        {
+            var held = await ThrowsAsync(() => fx.AcceptAsync("x-post-watcher", "production", "thread", "locked source", "lock-2"));
+            Expect(held.Code == "lock_held", "source lock was stolen");
+        }
+        Expect(File.Exists(Path.Combine(fx.DataRoot, "evidence", Hashing.Sha256("locked source") + ".txt")), "source lock dropped preserved text");
+
+        var left = await fx.DriveToExecuteAsync("task-advisor", "left", "wt-1", ("fetch", "notion-fetch", NotionFetchArgs()));
+        var right = await fx.DriveToExecuteAsync("x-post-watcher", "right", "wt-2", ("fetch", "x-fetch", XFetchArgs()));
+        var leftIndex = await GitProcess.RequiredAsync(Path.Combine(fx.DataRoot, "worktrees", left.IntakeId), "rev-parse", "--git-path", "index");
+        var rightIndex = await GitProcess.RequiredAsync(Path.Combine(fx.DataRoot, "worktrees", right.IntakeId), "rev-parse", "--git-path", "index");
+        var leftHead = await GitProcess.RequiredAsync(Path.Combine(fx.DataRoot, "worktrees", left.IntakeId), "rev-parse", "--git-path", "HEAD");
+        var rightHead = await GitProcess.RequiredAsync(Path.Combine(fx.DataRoot, "worktrees", right.IntakeId), "rev-parse", "--git-path", "HEAD");
+        Expect(Path.GetFullPath(leftIndex) != Path.GetFullPath(rightIndex) && Path.GetFullPath(leftHead) != Path.GetFullPath(rightHead), "intakes shared index or HEAD");
+    }
+
+    private static async Task TestFreshRootAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("fresh");
+        var driven = await fx.DriveToExecuteAsync("task-advisor", "fresh", "fresh-1", ("ask", "notion-fetch", NotionFetchArgs()));
+        var freshRoot = Path.Combine(fx.Root, "fresh-data");
+        Directory.CreateDirectory(freshRoot);
+        var fresh = new RuntimeHost(fx.Catalog, freshRoot, fx.Remote, "main");
+        var resumed = await fresh.AcceptAsync(fx.Request("task-advisor", "production", "room", "message", "fresh", "fresh-1", null));
+        Expect(Str(resumed, "intake_id") == driven.IntakeId && Code(resumed) == "handoff_unconfirmed", "fresh data root reissued a published handoff");
+        Expect(Kind(resumed) != "execute_operation", "fresh data root returned execute");
+    }
+
+    private static async Task TestFollowUpJudgmentAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("judge");
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "judge", "judge-1");
+        var firstRequest = Str(accepted, "decision_request_id");
+        var handed = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "judge", [], ("fetch", "x-fetch", XFetchArgs())));
+        Expect(Kind(handed) == "execute_operation", "follow-up judgment did not hand off the preceding operation");
+        var next = await fx.ResultAsync(Str(accepted, "intake_id"), handed, "succeeded", "[]");
+        Expect(Code(next) == "decision_required" && Str(next, "decision_request_id") != firstRequest, "completed preceding operation did not ask for another judgment");
+        var operationId = Str(handed, "operation_id");
+        var reply = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(next, "complete", [Update("shared-profile", "関心: 安定", "関心: 結果後", "result-" + operationId)], ("reply", "native-reply", new JsonObject { ["body"] = "追加判断" })));
+        Expect(Kind(reply) == "present_native_reply" && Str(reply, "body") == "追加判断", "second judgment did not present its reply");
+        Expect((await fx.ShowAsync(fx.Catalog.GetResource("shared-profile").RelativePath)).Contains("関心: 結果後", StringComparison.Ordinal), "follow-up judgment could not cite the result");
+        var state = fx.Load(Str(accepted, "intake_id"));
+        Expect(state.Operations.Count == 2 && state.Operations[0].OperationId != state.Operations[1].OperationId, "follow-up judgment reused the first operation");
+        Expect(Kind(await fx.Host.ResumeAsync(Str(accepted, "intake_id"))) != "present_native_reply", "follow-up reply was presented again");
+    }
+
+    private static string Decision(JsonObject accepted, string continuation, JsonObject[] updates, params (string Key, string Capability, JsonObject Arguments)[] operations)
+    {
+        var array = new JsonArray();
+        foreach (var operation in operations)
+        {
+            JsonNode item = new JsonObject
+            {
+                ["local_key"] = operation.Key,
+                ["capability_id"] = operation.Capability,
+                ["arguments"] = operation.Arguments
+            };
+            array.Add(item);
+        }
+        var memory = new JsonArray();
+        foreach (var update in updates) memory.Add((JsonNode)update);
+        return new JsonObject
+        {
+            ["decision_request_id"] = Str(accepted, "decision_request_id"),
+            ["context_revision"] = Str(accepted, "context_revision"),
+            ["reason"] = "fixture",
+            ["facts"] = new JsonArray(),
+            ["memory_updates"] = memory,
+            ["operations"] = array,
+            ["continuation"] = continuation
+        }.ToJsonString();
+    }
+
+    private static async Task TestDecisionRequestSeparatesPublicationAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("request-tx");
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "again", "req-1");
+        var first = Decision(accepted, "judge", [], ("fetch", "x-fetch", XFetchArgs()));
+        var handed = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), first);
+        Expect(Kind(handed) == "execute_operation", "first request was not handed off");
+        var firstTx = fx.Load(Str(accepted, "intake_id")).Transactions.Last(item => item.Purpose == "decision").TransactionId;
+        var retried = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), first);
+        Expect(Kind(retried) != "execute_operation", "same decision request minted another handoff");
+        var next = await fx.ResultAsync(Str(accepted, "intake_id"), handed, "succeeded", "[]");
+        Expect(Code(next) == "decision_required", "a follow-up judgment was skipped");
+        var second = Decision(next, "judge", [], ("fetch", "x-fetch", XFetchArgs()));
+        var again = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), second);
+        Expect(Kind(again) == "execute_operation", "same content on a new decision request was not handed off");
+        var secondTx = fx.Load(Str(accepted, "intake_id")).Transactions.Last(item => item.Purpose == "decision").TransactionId;
+        Expect(secondTx != firstTx && Str(again, "operation_id") != Str(handed, "operation_id"), "new decision request reused the first publication");
+    }
+
+    private static async Task TestRecoverKeepsNewerResultAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("recover-old");
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "keep", "keep-1",
+            ("fetch", "x-fetch", XFetchArgs("1")),
+            ("again", "x-fetch", XFetchArgs("2")));
+        var decisionTx = fx.Load(driven.IntakeId).Transactions.First(item => item.Purpose == "decision").TransactionId;
+        var saved = await fx.ResultAsync(driven.IntakeId, driven.Action, "succeeded", "kept");
+        Expect(Kind(saved) == "execute_operation" && Code(saved) != "decision_required", "unchanged premise asked for another judgment");
+        var recovered = await fx.Host.RecoverPublicationAsync(decisionTx);
+        Expect(Kind(recovered) != "execute_operation", "old publication recovery reissued the first operation");
+        var state = fx.Load(driven.IntakeId);
+        Expect(state.Operations[0].ResultStatus == "succeeded" && state.Operations[1].State == "handed_off", "old publication recovery rolled back the newer result");
+        var resume = await fx.Host.ResumeAsync(driven.IntakeId);
+        Expect(Code(resume) == "handoff_unconfirmed" && Str(resume, "operation_id") == Str(saved, "operation_id"), "resume after an old recovery lost the current handoff");
+    }
+
+    private static async Task TestCurrentResultFailureResumesAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("resume-result");
+        fx.InstallFailOnceHook();
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "two", "two-1",
+            ("fetch", "x-fetch", XFetchArgs("1")),
+            ("next", "x-fetch", XFetchArgs("2")));
+        var requestId = fx.Load(driven.IntakeId).DecisionRequestId;
+        await File.WriteAllTextAsync(Path.Combine(fx.Remote, "fail-once"), "1", Utf8);
+        var result = ResultJson(driven.Action, "succeeded", "external-ok", fx.NamespaceName, "production");
+        var failed = await fx.Host.ReturnResultAsync(driven.IntakeId, Str(driven.Action, "operation_id"), result);
+        Expect(Code(failed) == "publication_blocked", "result push failure was treated as success");
+        var transactionId = TransactionId(fx, driven.IntakeId, "result-" + Str(driven.Action, "operation_id"));
+        var recovered = await fx.Host.RecoverPublicationAsync(transactionId);
+        Expect(Code(recovered) == "publication_recovered" && Kind(recovered) != "execute_operation", "result recovery returned the next operation");
+        Expect(fx.Load(driven.IntakeId).Operations[0].ResultStatus == "succeeded", "result recovery dropped the preserved result");
+        var resume = await fx.Host.ResumeAsync(driven.IntakeId);
+        Expect(Code(resume) == "result_recorded" && Str(resume, "decision_request_id") == requestId, "current result failure stayed stuck or asked for another judgment");
+        var continued = await fx.Host.ReturnResultAsync(driven.IntakeId, Str(driven.Action, "operation_id"), result);
+        Expect(Kind(continued) == "execute_operation" && Str(continued, "capability_id") == "x-fetch", "returning the same result did not hand off the next operation");
+        Expect(fx.Load(driven.IntakeId).DecisionRequestId == requestId, "continuing the next operation started another judgment");
+    }
+
+    private static async Task TestNextHandoffStopsWhenPremiseChangesAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("next-premise");
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "split", "split-1",
+            ("fetch", "x-fetch", XFetchArgs("1")),
+            ("next", "x-fetch", XFetchArgs("2")));
+        var requestId = fx.Load(driven.IntakeId).DecisionRequestId;
+        await fx.PushFileAsync(fx.Catalog.GetResource("shared-profile").RelativePath, "# profile\n関心: 途中\n");
+        var saved = await fx.ResultAsync(driven.IntakeId, driven.Action, "succeeded", "seen");
+        Expect(Code(saved) == "premise_changed" && Kind(saved) != "execute_operation", "a changed premise still handed off the next operation");
+        var state = fx.Load(driven.IntakeId);
+        Expect(state.Operations[0].ResultStatus == "succeeded" && state.Operations[1].State != "handed_off", "the observed result was dropped or the next operation was handed off");
+        Expect(state.DecisionRequestId == requestId && state.Progress != "needs_decision", "a changed premise started another judgment");
+        var raw = ResultJson(driven.Action, "succeeded", "seen", fx.NamespaceName, "production");
+        Expect((await fx.ShowAsync("runtime/evidence/results/" + Str(driven.Action, "operation_id") + "/" + Hashing.Sha256(raw) + ".json")).Contains("seen", StringComparison.Ordinal), "the observed result was not published");
+    }
+
+    private static async Task TestUninspectedWriteStopsAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("uninspected");
+        var task = await fx.AcceptAsync("task-advisor", "production", "room", "ask", "ask-1");
+        var asked = await fx.Host.SubmitDecisionAsync(Str(task, "intake_id"), Decision(task, "complete", [], ("ask", "notion-question", new JsonObject())));
+        Expect(Code(asked) == "capability_uninspected" && Kind(asked) != "execute_operation", "an uninspected question was handed off");
+        var digest = await fx.AcceptAsync("digest-advisor", "production", "thread", "save direct", "save-direct-1");
+        var directSave = await fx.Host.SubmitDecisionAsync(Str(digest, "intake_id"), Decision(digest, "complete", [],
+            ("save", "hatena-save", new JsonObject { ["url"] = "https://example.invalid/post" })));
+        Expect(Code(directSave) == "capability_uninspected" && Kind(directSave) != "execute_operation", "an uninspected hatena save was handed off");
+        var readThenWrite = await fx.AcceptAsync("task-advisor", "production", "room", "read then ask", "save-1");
+        var handed = await fx.Host.SubmitDecisionAsync(Str(readThenWrite, "intake_id"), Decision(readThenWrite, "complete", [],
+            ("fetch", "notion-fetch", NotionFetchArgs()),
+            ("ask", "notion-question", new JsonObject { ["target"] = "課題", ["question"] = "完了しましたか？" })));
+        Expect(Kind(handed) == "execute_operation" && Str(handed, "capability_id") == "notion-fetch", "a read before an uninspected write was not handed off");
+        var stopped = await fx.ResultAsync(Str(readThenWrite, "intake_id"), handed, "succeeded", "row");
+        Expect(Code(stopped) == "capability_uninspected" && Kind(stopped) != "execute_operation", "an uninspected question was handed off after the fetch");
+        var state = fx.Load(Str(readThenWrite, "intake_id"));
+        Expect(state.Operations[0].ResultStatus == "succeeded" && state.Operations[1].State != "handed_off", "the fetch result was dropped or the question was handed off");
+    }
+
+    private static async Task TestPolicySnapshotStopsNextHandoffAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("policy");
+        var policy = Path.Combine(fx.Root, "role.md");
+        await File.WriteAllTextAsync(policy, "role-v1\n", Utf8);
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "policy", "policy-1");
+        await fx.Host.BindPolicySnapshotAsync(Str(accepted, "intake_id"), policy);
+        var bound = fx.Load(Str(accepted, "intake_id"));
+        accepted["context_revision"] = bound.ContextRevision;
+        var handed = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete", [],
+            ("fetch", "x-fetch", XFetchArgs("1")),
+            ("next", "x-fetch", XFetchArgs("2"))));
+        Expect(Kind(handed) == "execute_operation", "a bound policy snapshot blocked the first handoff");
+        Expect(fx.Load(Str(accepted, "intake_id")).PolicySnapshotHash == Hashing.Sha256("role-v1\n"), "policy snapshot hash was not recorded");
+        await File.WriteAllTextAsync(policy, "role-v2\n", Utf8);
+        var stopped = await fx.ResultAsync(Str(accepted, "intake_id"), handed, "succeeded", "kept");
+        Expect(Code(stopped) == "premise_changed" && Kind(stopped) != "execute_operation", "a changed policy snapshot still handed off the next operation");
+        Expect(fx.Load(Str(accepted, "intake_id")).Operations[0].ResultStatus == "succeeded", "a policy change dropped the observed result");
+    }
+
+    private static async Task TestAgentOutputIsNotRepairedAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("agent");
+        var x = await fx.AcceptAsync("x-post-watcher", "production", "thread", "保存しない", "agent-1");
+        var denied = Decision(x, "complete", [], ("save", "hatena-save", new JsonObject { ["url"] = "https://example.invalid/post" }));
+        var rejected = await fx.Host.SubmitAgentDecisionAsync(Str(x, "intake_id"), denied, "stdout-raw", "stderr-raw", 0);
+        Expect(Code(rejected) == "capability_forbidden", "runtime treated the save prohibition sentence as the capability check");
+        Expect(await File.ReadAllTextAsync(Path.Combine(fx.DataRoot, "agent", Str(x, "decision_request_id"), "stdout.txt"), Utf8) == "stdout-raw", "agent stdout was not preserved");
+
+        var x2 = await fx.AcceptAsync("x-post-watcher", "production", "thread", "fence", "agent-2");
+        var fenced = "```json\n" + Decision(x2, "complete", [], ("fetch", "x-fetch", XFetchArgs())) + "\n```";
+        var invalid = await fx.Host.SubmitAgentDecisionAsync(Str(x2, "intake_id"), fenced, "out", "", 0);
+        Expect(Code(invalid) == "decision_invalid", "fenced model output was repaired into a decision");
+        Expect(File.Exists(Path.Combine(fx.DataRoot, "decisions", Hashing.Sha256(fenced) + ".json")), "unrepaired model output was discarded");
+        Expect(fx.Load(Str(x2, "intake_id")).Operations.Count == 0, "invalid model output created an operation");
+        var incomplete = JsonHelp.ParseObject(Decision(x2, "judge", [], ("fetch", "x-fetch", XFetchArgs())));
+        incomplete.Remove("memory_updates");
+        var operations = (JsonArray)incomplete["operations"]!;
+        var operation = (JsonObject)operations[0]!;
+        operation.Remove("local_key");
+        operation.Remove("arguments");
+        var shape = await fx.Host.SubmitAgentDecisionAsync(Str(x2, "intake_id"), incomplete.ToJsonString(), "shape-out", "", 0);
+        Expect(Code(shape) == "decision_invalid", "a decision missing required fields escaped as a process failure");
+        Expect(fx.Load(Str(x2, "intake_id")).Operations.Count == 0, "incomplete model output created an operation");
+    }
+
+    private static async Task TestOwnMemoryUpdateAllowsNextHandoffAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("own-memory");
+        var accepted = await fx.AcceptAsync("x-post-watcher", "production", "thread", "own update", "own-1");
+        var handed = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete",
+            [Update("shared-profile", "関心: 安定", "関心: 自分の更新")],
+            ("fetch", "x-fetch", XFetchArgs("1")),
+            ("next", "x-fetch", XFetchArgs("2"))));
+        Expect(Kind(handed) == "execute_operation" && Str(handed, "capability_id") == "x-fetch", "a decision with its own memory update did not hand off the first read");
+        var continued = await fx.ResultAsync(Str(accepted, "intake_id"), handed, "succeeded", "seen");
+        Expect(Kind(continued) == "execute_operation" && Str(continued, "capability_id") == "x-fetch", "the decision's own memory update stopped the next operation: " + continued.ToJsonString());
+        Expect(Str(continued, "operation_id") != Str(handed, "operation_id"), "the next operation reused the first operation");
+        Expect((await fx.ShowAsync(fx.Catalog.GetResource("shared-profile").RelativePath)).Contains("関心: 自分の更新", StringComparison.Ordinal), "the decision memory update was not published");
+
+        await using var external = await Fixture.CreateAsync("own-memory-external");
+        var other = await external.AcceptAsync("x-post-watcher", "production", "thread", "external after own", "own-2");
+        var started = await external.Host.SubmitDecisionAsync(Str(other, "intake_id"), Decision(other, "complete",
+            [Update("shared-profile", "関心: 安定", "関心: 自分の更新")],
+            ("fetch", "x-fetch", XFetchArgs("1")),
+            ("next", "x-fetch", XFetchArgs("2"))));
+        await external.PushFileAsync(external.Catalog.GetResource("shared-profile").RelativePath, "# profile\n関心: 他人\n");
+        var stopped = await external.ResultAsync(Str(other, "intake_id"), started, "succeeded", "kept");
+        Expect(Code(stopped) == "premise_changed" && Kind(stopped) != "execute_operation", "an external memory change after the decision was ignored");
+        Expect(external.Load(Str(other, "intake_id")).Operations[0].ResultStatus == "succeeded", "an external change dropped the observed result");
+    }
+
+    private static async Task TestRecoverKeepsResultMismatchAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("recover-mismatch");
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "mismatch", "mis-1", ("fetch", "x-fetch", XFetchArgs()));
+        var decisionTx = fx.Load(driven.IntakeId).Transactions.First(item => item.Purpose == "decision").TransactionId;
+        var bad = JsonHelp.ParseObject(ResultJson(driven.Action, "succeeded", "wrong", fx.NamespaceName, "production"));
+        bad["operation_id"] = "op_0000000000000000";
+        var rejected = await fx.Host.ReturnResultAsync(driven.IntakeId, Str(driven.Action, "operation_id"), bad.ToJsonString());
+        Expect(Code(rejected) == "result_mismatch", "a mismatched result id was accepted");
+        var recovered = await fx.Host.RecoverPublicationAsync(decisionTx);
+        Expect(Kind(recovered) != "execute_operation" && Code(recovered) == "publication_recovered", "recovery of the old decision reissued the operation");
+        Expect(fx.Load(driven.IntakeId).BlockCode == "result_mismatch", "recovery replaced the result mismatch stop");
+        Expect(Code(await fx.Host.ResumeAsync(driven.IntakeId)) == "result_mismatch", "resume lost the result mismatch stop");
+    }
+
+    private static async Task TestCatalogLoadAndResolutionAsync()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "bot-catalog-test-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(root);
+        try
+        {
+            var customCapsPath = Path.Combine(root, "custom-caps.json");
+            await File.WriteAllTextAsync(customCapsPath, """
+                {
+                  "capabilities": [{ "capability_id": "custom", "effect": "read" }],
+                  "resources": [{ "resource_id": "r1", "path": "bots/b1/state.md", "writers": ["b1"] }],
+                  "bots": [{ "bot_id": "b1", "outreach": false, "resources": ["r1"], "capabilities": ["native-reply"] }]
+                }
+                """, Utf8);
+            Expect((await ThrowsAsync(() => { BotCatalog.Load(customCapsPath); return Task.CompletedTask; })).Code == "catalog_invalid",
+                "custom top-level capabilities array should be rejected");
+
+            var unknownCapPath = Path.Combine(root, "unknown-cap.json");
+            await File.WriteAllTextAsync(unknownCapPath, """
+                {
+                  "resources": [{ "resource_id": "r1", "path": "bots/b1/state.md", "writers": ["b1"] }],
+                  "bots": [{ "bot_id": "b1", "outreach": false, "resources": ["r1"], "capabilities": ["news-fetch"] }]
+                }
+                """, Utf8);
+            Expect((await ThrowsAsync(() => { BotCatalog.Load(unknownCapPath); return Task.CompletedTask; })).Code == "catalog_invalid",
+                "unknown capability in catalog should be rejected");
+
+            var traversalPath = Path.Combine(root, "traversal.json");
+            await File.WriteAllTextAsync(traversalPath, """
+                {
+                  "resources": [{ "resource_id": "r1", "path": "../escape.md", "writers": ["b1"] }],
+                  "bots": [{ "bot_id": "b1", "outreach": false, "resources": ["r1"], "capabilities": ["native-reply"] }]
+                }
+                """, Utf8);
+            Expect((await ThrowsAsync(() => { BotCatalog.Load(traversalPath); return Task.CompletedTask; })).Code == "path",
+                "path traversal in catalog resource path should be rejected");
+
+            var prevCwd = Environment.CurrentDirectory;
+            try
+            {
+                Environment.CurrentDirectory = root;
+                Expect((await ThrowsAsync(() => { BotCatalog.Resolve(new Dictionary<string, string>()); return Task.CompletedTask; })).Code == "usage",
+                    "missing default bots/catalog.json should fail with usage");
+            }
+            finally
+            {
+                Environment.CurrentDirectory = prevCwd;
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private static async Task TestSubmoduleGitlinkCompatibilityAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("submodule", withSubmoduleGitlink: true);
+        var flags = new Dictionary<string, string>
+        {
+            ["catalog"] = fx.CatalogPath,
+            ["data-root"] = fx.DataRoot,
+            ["remote"] = fx.Remote,
+            ["event"] = "submod-1",
+            ["bot"] = "x-post-watcher",
+            ["trigger"] = "chat",
+            ["text-file"] = Path.Combine(fx.Root, "submod-input.txt")
+        };
+        await File.WriteAllTextAsync(flags["text-file"], "submodule test update", Utf8);
+        var updated = await Outreach.RunAsync("start", flags, round =>
+        {
+            var worktree = Path.Combine(Path.GetDirectoryName(round)!, "workspace");
+            Expect(Directory.Exists(Path.Combine(worktree, "harness")), "gitlink directory should exist in worktree");
+            File.WriteAllText(Path.Combine(round, "decision.json"),
+                """{"outcome":"updated","reason":"submodule compatibility","memory_updates":[{"resource_id":"shared-profile","before":"関心: 安定","after":"関心: サブモジュール確認","sources":["intake"]}]}""", Utf8);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(updated["status"]?.ToString() == "finished", "Outreach with submodule gitlink failed");
+        Expect((await fx.ShowAsync(fx.Catalog.GetResource("shared-profile").RelativePath)).Contains("関心: サブモジュール確認", StringComparison.Ordinal),
+            "memory update failed when repo contains submodule gitlink");
+        var tree = await GitProcess.RequiredAsync(fx.Remote, "ls-tree", "main", "harness");
+        Expect(tree.Contains("160000 commit ", StringComparison.Ordinal), "submodule gitlink was lost or modified: " + tree);
+    }
+
+    private static async Task TestDecisionPromptStatesRequiredFieldsAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("prompt");
+        foreach (var botId in new[] { "x-post-watcher", "digest-advisor", "task-advisor" })
+        {
+            var prompt = AgentAdapter.DecisionPrompt(fx.Catalog, fx.Catalog.GetBot(botId));
+            Expect(prompt.Contains("\"memory_updates\": []", StringComparison.Ordinal), botId + ": missing empty memory_updates rule");
+            Expect(prompt.Contains("\"operations\": []", StringComparison.Ordinal), botId + ": missing empty operations rule");
+            Expect(prompt.Contains("\"local_key\"", StringComparison.Ordinal)
+                && prompt.Contains("\"arguments\":", StringComparison.Ordinal)
+                && prompt.Contains("引数が無くても空オブジェクトにする", StringComparison.Ordinal),
+                botId + ": missing operation local_key and arguments rules");
+        }
+        var digestPrompt = AgentAdapter.DecisionPrompt(fx.Catalog, fx.Catalog.GetBot("digest-advisor"));
+        Expect(digestPrompt.Contains("digest-state", StringComparison.Ordinal)
+            && digestPrompt.Contains("hatena-save", StringComparison.Ordinal)
+            && digestPrompt.Contains("native-reply", StringComparison.Ordinal)
+            && !digestPrompt.Contains("watcher-state", StringComparison.Ordinal)
+            && !digestPrompt.Contains("x-fetch", StringComparison.Ordinal),
+            "digest-advisor judge prompt leaked incompatible fields");
+        var taskPrompt = AgentAdapter.DecisionPrompt(fx.Catalog, fx.Catalog.GetBot("task-advisor"));
+        Expect(taskPrompt.Contains("task-progress", StringComparison.Ordinal)
+            && taskPrompt.Contains("notion-fetch", StringComparison.Ordinal)
+            && taskPrompt.Contains("notion-question", StringComparison.Ordinal)
+            && !taskPrompt.Contains("x-fetch", StringComparison.Ordinal),
+            "task-advisor judge prompt contained incompatible fields");
+        var xPrompt = AgentAdapter.DecisionPrompt(fx.Catalog, fx.Catalog.GetBot("x-post-watcher"));
+        Expect(xPrompt.Contains("watcher-state", StringComparison.Ordinal)
+            && xPrompt.Contains("x-fetch", StringComparison.Ordinal)
+            && !xPrompt.Contains("hatena-save", StringComparison.Ordinal),
+            "x-post-watcher judge prompt missing expected fields");
+    }
+
+    private static JsonObject XFetchArgs(string query = "Codex") => new() { ["kind"] = "search", ["query"] = query };
+    private static JsonObject NotionFetchArgs(string target = "確認対象の項目") => new() { ["target"] = target };
+
+    private static async Task TestResultSurvivesPremiseChangeAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("result-premise");
+        var driven = await fx.DriveToExecuteAsync("x-post-watcher", "later", "later-1", ("fetch", "x-fetch", XFetchArgs()));
+        await fx.PushFileAsync(fx.Catalog.GetResource("shared-profile").RelativePath, "# profile\n関心: 後から\n");
+        var saved = await fx.ResultAsync(driven.IntakeId, driven.Action, "succeeded", "observed");
+        Expect(Kind(saved) == "finished" && Str(saved, "reason") == "completed", "an observed result was blocked by a later profile change: " + saved.ToJsonString());
+    }
+
+    private static async Task TestDeliveryRetryAsync()
+    {
+        await using var fx = await Fixture.CreateAsync("delivery");
+        fx.InstallFailOnceHook();
+        await File.WriteAllTextAsync(Path.Combine(fx.Remote, "fail-once"), "1", Utf8);
+        var accepted = await fx.AcceptAsync("digest-advisor", "production", "thread", "unsent", "unsent-1");
+        var blocked = await fx.Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete", [], ("reply", "native-reply", new JsonObject { ["body"] = "未公開" })));
+        Expect(Code(blocked) == "publication_blocked", "unsent reply was handed off");
+        var planned = fx.Load(Str(accepted, "intake_id")).Operations[0];
+        var unsent = new JsonObject { ["operation_id"] = planned.OperationId, ["body_sha256"] = Hashing.Sha256("未公開"), ["statement"] = "shown" }.ToJsonString();
+        var rejected = await ThrowsAsync(() => fx.Host.RecordDeliveryAsync(planned.OperationId, unsent));
+        Expect(rejected.Code == "delivery_not_handed_off", "delivery was accepted before handoff");
+
+        var presented = await fx.DriveToExecuteAsync("x-post-watcher", "retry", "retry-1", ("reply", "native-reply", new JsonObject { ["body"] = "再公開" }));
+        await File.WriteAllTextAsync(Path.Combine(fx.Remote, "fail-once"), "1", Utf8);
+        var evidence = new JsonObject { ["operation_id"] = Str(presented.Action, "operation_id"), ["body_sha256"] = Hashing.Sha256("再公開"), ["statement"] = "shown" }.ToJsonString();
+        var failed = await fx.Host.RecordDeliveryAsync(Str(presented.Action, "operation_id"), evidence);
+        Expect(Code(failed) == "publication_blocked", "failed delivery publication was reported as recorded");
+        var retried = await fx.Host.RecordDeliveryAsync(Str(presented.Action, "operation_id"), evidence);
+        Expect(Str(retried, "reason") == "delivery_recorded", "delivery retry did not publish the preserved evidence");
+    }
+
+    private static JsonObject Update(string resourceId, string before, string after, string source = "intake") => new()
+    {
+        ["resource_id"] = resourceId,
+        ["before"] = before,
+        ["after"] = after,
+        ["sources"] = new JsonArray(JsonValue.Create(source))
+    };
+
+    private static string ResultJson(JsonObject action, string status, string body, string namespaceName, string environment, string? externalRef = null)
+    {
+        var capability = Str(action, "capability_id");
+        var arguments = action["arguments"]!.ToJsonString();
+        var json = new JsonObject
+        {
+            ["operation_id"] = Str(action, "operation_id"),
+            ["capability_id"] = capability,
+            ["namespace"] = namespaceName,
+            ["environment"] = environment,
+            ["request_hash"] = Hashing.Sha256(capability + "\n" + arguments),
+            ["status"] = status,
+            ["body"] = body
+        };
+        if (externalRef is not null) json["external_ref"] = externalRef;
+        return json.ToJsonString();
+    }
+
+    private static string TransactionId(Fixture fx, string intakeId, string prefix)
+    {
+        var state = fx.Load(intakeId);
+        return state.Transactions.Last(item => item.Purpose.StartsWith(prefix, StringComparison.Ordinal)).TransactionId;
+    }
+
+    private static string Kind(JsonObject json) => Str(json, "kind");
+    private static string Code(JsonObject json) => Str(json, "code");
+    private static string Str(JsonObject json, string name) => json[name]?.GetValue<string>() ?? "";
+
+    private static void Expect(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private static bool Distinct(params string[] values) => values.Distinct(StringComparer.Ordinal).Count() == values.Length;
+
+    private static async Task<RuntimeFailure> ThrowsAsync(Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (RuntimeFailure ex)
+        {
+            return ex;
+        }
+        throw new InvalidOperationException("Expected a runtime failure.");
+    }
+
+    public static async Task OutreachAsync()
+    {
+        var normalArgs = AgentAdapter.GrokStartInfo(".", true, "prompt", "socket", "log").ArgumentList;
+        var evaluationArgs = AgentAdapter.GrokStartInfo(".", true, "prompt", "socket", "log", 12).ArgumentList;
+        Expect(!normalArgs.Contains("--max-turns"), "normal research inherited an evaluation budget");
+        var option = evaluationArgs.IndexOf("--max-turns");
+        Expect(option >= 0 && evaluationArgs[option + 1] == "12", "explicit evaluation budget lost");
+        await using var fx = await Fixture.CreateAsync("outreach");
+        var input = Path.Combine(fx.Root, "message.txt");
+        File.WriteAllText(input, "この話題は今回だけ見送る");
+        var flags = new Dictionary<string, string>
+        {
+            ["catalog"] = fx.CatalogPath,
+            ["data-root"] = fx.DataRoot,
+            ["remote"] = fx.Remote,
+            ["event"] = "message-1",
+            ["bot"] = "digest-advisor",
+            ["trigger"] = "chat",
+            ["text-file"] = input
+        };
+        Task<JsonObject> Start(string raw) => Outreach.RunAsync("start", flags, round =>
+        {
+            File.WriteAllText(Path.Combine(round, "decision.json"), raw);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        const string profilePath = "shared/profile.md";
+        var received = await Outreach.RunAsync("start", flags, async round =>
+        {
+            await fx.PushFileAsync(profilePath, "# profile\n別の記事への反応\n関心: 安定\n");
+            File.WriteAllText(Path.Combine(round, "decision.json"),
+                """{"outcome":"updated","reason":"本人の反応","memory_updates":[{"resource_id":"shared-profile","before":"関心: 安定","after":"今回の記事だけ見送り","sources":["intake"]}]}""");
+            return new AgentRun(0, "", "", false);
+        });
+        Expect(received["status"]?.ToString() == "finished", "feedback was not published");
+        Expect((await fx.ShowAsync(profilePath)).Contains("別の記事への反応\n今回の記事だけ見送り"), "concurrent feedback lost");
+        flags["event"] = "same-target";
+        var conflict = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
+        {
+            await fx.PushFileAsync(profilePath, "# profile\n別の記事への反応\n今回の記事だけ見送り済み\n");
+            File.WriteAllText(Path.Combine(round, "decision.json"),
+                """{"outcome":"updated","reason":"訂正","memory_updates":[{"resource_id":"shared-profile","before":"今回の記事だけ見送り","after":"変更","sources":["intake"]}]}""");
+            return new AgentRun(0, "", "", false);
+        }));
+        Expect(conflict.Code == "premise_changed", "overlapping feedback changed the target");
+        flags["bot"] = "x-post-watcher";
+        flags["trigger"] = "routine";
+        var next = await Outreach.RunAsync("start", flags, round =>
+        {
+            var workspace = Path.Combine(Path.GetDirectoryName(round)!, "workspace");
+            Expect(File.ReadAllText(Path.Combine(workspace, "shared/profile.md")).Contains("今回の記事だけ見送り"), "shared feedback missing");
+            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"notify","reason":"別の投稿","operation":{"capability_id":"native-reply","arguments":{"body":"新しい投稿"}}}""");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(next["status"]?.ToString() == "execute", "reply was not handed off");
+        var repeat = await Start("invalid");
+        Expect(repeat["status"]?.ToString() == "waiting" && repeat["operation"] == null, "duplicate handoff");
+        await fx.PushFileAsync("other.txt", "先行変更");
+        fx.InstallFailOnceHook();
+        File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "");
+        flags["result-file"] = Path.Combine(fx.Root, "receipt.json");
+        File.WriteAllText(flags["result-file"], new JsonObject { ["operation_id"] = next["operation_id"]!.DeepClone(), ["status"] = "prepared" }.ToJsonString());
+        try { await Outreach.RunAsync("result", flags); throw new Exception("hook did not reject push"); }
+        catch (RuntimeFailure ex) when (ex.Code == "publication_blocked") { }
+        var recovered = await Outreach.RunAsync("publish", flags);
+        Expect(recovered["status"]?.ToString() == "finished" && recovered["operation"] == null, "recovery replayed reply");
+        Expect((await fx.ShowAsync("other.txt")).Contains("先行変更"), "lost concurrent change");
+        flags["trigger"] = "chat";
+        flags["event"] = "ambiguous";
+        var quote = "1番は興味があります";
+        File.WriteAllText(input, quote);
+        var confirmation = new JsonObject
+        {
+            ["operation_id"] = next["operation_id"]!.DeepClone(),
+            ["body_sha256"] = Hashing.Sha256("新しい投稿"),
+            ["source_quote"] = quote
+        };
+        var acknowledge = new JsonObject { ["outcome"] = "updated", ["reason"] = "本人反応", ["confirmation"] = confirmation }.ToJsonString();
+        await Start(acknowledge);
+        var historyPath = "bots/x-post-watcher/history.md";
+        Expect((await GitProcess.RunAsync(fx.Remote, "cat-file", "-e", "main:" + historyPath)).Code != 0, "ambiguous reply confirmed");
+        flags["reply-to"] = next["operation_id"]!.ToString();
+        flags["event"] = "identified";
+        await Start(acknowledge);
+        var acknowledged = await fx.ShowAsync(historyPath);
+        Expect(acknowledged.Contains("## 受領確認") && acknowledged.Contains(flags["reply-to"]), "prepared reply not confirmed");
+        flags["event"] = "duplicate-confirmation";
+        await Start(acknowledge);
+        Expect(await fx.ShowAsync(historyPath) == acknowledged, "duplicate confirmation");
+        flags.Remove("reply-to");
+        flags["event"] = "second-notification";
+        flags["trigger"] = "routine";
+        var identifiedBody = "話題の投稿 https://example.org/follow-up";
+        var second = await Start("""{"outcome":"notify","reason":"新規","operation":{"capability_id":"native-reply","arguments":{"body":"話題の投稿 https://example.org/follow-up"}}}""");
+        File.WriteAllText(flags["result-file"], new JsonObject { ["operation_id"] = second["operation_id"]!.DeepClone(), ["status"] = "prepared" }.ToJsonString());
+        await Outreach.RunAsync("result", flags);
+        flags["trigger"] = "chat";
+        flags["event"] = "confirmation-with-url";
+        quote = "https://example.org/follow-up を紹介してくれてありがとう";
+        File.WriteAllText(input, quote);
+        confirmation["operation_id"] = second["operation_id"]!.DeepClone();
+        confirmation["source_quote"] = quote;
+        confirmation["body_sha256"] = Hashing.Sha256(identifiedBody);
+        await Start(new JsonObject { ["outcome"]="updated", ["reason"]="URLで対象が明確", ["confirmation"]=confirmation.DeepClone() }.ToJsonString());
+        Expect((await fx.ShowAsync(historyPath)).Contains("operation_id: " + second["operation_id"]), "unique source URL not confirmed");
+        flags["bot"] = "task-advisor";
+        var task = await Start("""{"outcome":"operation","reason":"進捗確認","operation":{"capability_id":"notion-fetch","arguments":{"target":"課題"}}}""");
+        Expect(task["status"]?.ToString() == "execute", "missing task fetch");
+        File.WriteAllText(flags["result-file"], new JsonObject { ["operation_id"] = task["operation_id"]!.DeepClone(), ["status"] = "unavailable" }.ToJsonString());
+        var end = await Outreach.RunAsync("result", flags, round =>
+        {
+            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"uncertain","reason":"進捗未確認"}""");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(end["outcome"]?.ToString() == "uncertain", "unavailable conflated with quiet");
+        flags["bot"] = "digest-advisor";
+        flags["event"] = "missing-output";
+        var missing = await ThrowsAsync(() => Outreach.RunAsync("start", flags,
+            _ => Task.FromResult(new AgentRun(0, "", "", false))));
+        Expect(missing.Code == "decision" && (await Start("invalid"))["status"]?.ToString() == "decision_missing",
+            "missing output did not leave an inspectable stop");
+        flags["event"] = "budget-failure";
+        flags["max-turns"] = "12";
+        var failed = await ThrowsAsync(() => Outreach.RunAsync("start", flags,
+            _ => Task.FromResult(new AgentRun(1, "partial", "budget reached", false))));
+        Expect(failed.Code == "agent_failed" && (await Start("invalid"))["status"]?.ToString() == "agent_failed",
+            "failed evaluation lost its stopped state");
+        flags.Remove("max-turns");
+
+        const string reply = """{"outcome":"notify","reason":"new","operation":{"capability_id":"native-reply","arguments":{"body":"N20261128-01 https://example.org/item"}}}""";
+        flags["event"] = "history-race";
+        var stale = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
+        {
+            await fx.PushFileAsync("bots/x-post-watcher/history.md", "紹介済み https://example.org/item");
+            File.WriteAllText(Path.Combine(round, "decision.json"), reply);
+            return new AgentRun(0, "", "", false);
+        }));
+        Expect(stale.Code == "premise_changed", "concurrent X history change allowed stale digest handoff");
+        await fx.PushFileAsync("bots/digest-advisor/history.md", "# history\n");
+        flags["event"] = "confirmed";
+        var sent = await Start(reply);
+        File.WriteAllText(flags["result-file"], new JsonObject
+        {
+            ["operation_id"] = sent["operation_id"]!.DeepClone(),
+            ["status"] = "succeeded",
+            ["delivery_reference"] = "receipt-01"
+        }.ToJsonString());
+        await Outreach.RunAsync("result", flags);
+        var history = await fx.ShowAsync("bots/digest-advisor/history.md");
+        foreach (var field in new[] { "operation_id: " + sent["operation_id"], "delivery_reference: receipt-01",
+            "confirmed_at_utc:", "targets: [\"N20261128-01\",\"https://example.org/item\"]", "body_json:" })
+            Expect(history.Contains(field), "confirmed history missing " + field);
+
+        flags["bot"] = "task-advisor";
+        flags["backend"] = "openclaw";
+        flags["event"] = "question-write";
+        const string question = """{"outcome":"notify","reason":"不足分を本人に確認","operation":{"capability_id":"notion-question","arguments":{"target":"課題の進捗行","question":"必要数を集めましたか？"}}}""";
+        var ask = await Start(question);
+        Expect(ask["status"]?.ToString() == "execute" && ask["operation"]?["capability_id"]?.ToString() == "notion-question",
+            "explicit question was rejected or treated as a notification");
+        Expect((await Start(question))["status"]?.ToString() == "waiting", "question handed off twice");
+        flags["event"] = "stale-gateway-read";
+        var changedInput = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
+        {
+            const string path = "bots/digest-advisor/history.md";
+            var content = await fx.ShowAsync(path);
+            var reads = new JsonObject { [path] = Hashing.Sha256(content.Replace("\r\n", "\n")) };
+            File.WriteAllText(Path.Combine(round, "gateway-read-hashes.json"), reads.ToJsonString());
+            await fx.PushFileAsync(path, content + "\n新しい紹介\n");
+            File.WriteAllText(Path.Combine(round, "decision.json"), question);
+            return new AgentRun(0, "", "", false);
+        }));
+        Expect(changedInput.Code == "premise_changed", "Gateway handed off a decision after a supplied file changed");
+        flags["event"] = "ambiguous-question";
+        var ambiguous = await ThrowsAsync(() => Start("""{"outcome":"notify","reason":"最新値を読む","operation":{"capability_id":"notion-question","arguments":{"target":"進捗"}}}"""));
+        Expect(ambiguous.Code == "decision", "ambiguous read was converted to a write");
+
+        // Backend-first prompt content, capability_descriptions override, reference paths, and in-flight legacy recovery.
+        flags.Remove("backend");
+        flags["bot"] = "digest-advisor";
+        flags["trigger"] = "routine";
+        flags["event"] = "prompt-digest-check";
+        var digestPromptPath = "";
+        var unregisteredErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
+        {
+            digestPromptPath = Path.Combine(round, "prompt.md");
+            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"operation","reason":"旧能力","operation":{"capability_id":"news-fetch","arguments":{}}}""");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        }));
+        Expect(unregisteredErr.Code == "capability", "Outreach accepted unregistered capability");
+        var digestPrompt = File.ReadAllText(digestPromptPath);
+        Expect(!digestPrompt.Contains("news-fetch", StringComparison.Ordinal) && !digestPrompt.Contains("取得や保存は登録能力で依頼", StringComparison.Ordinal),
+            "digest prompt still exposed retired capability or legacy delegation wording");
+        Expect(digestPrompt.Contains("調査・探索・既知照合・判断の主体はあなた自身", StringComparison.Ordinal)
+            && digestPrompt.Contains("hatena-save", StringComparison.Ordinal)
+            && digestPrompt.Contains("demo-digest", StringComparison.Ordinal)
+            && digestPrompt.Contains("native-reply", StringComparison.Ordinal),
+            "digest prompt missing backend-first wording, capability_descriptions override, or allowed capabilities");
+
+        flags["bot"] = "task-advisor";
+        flags["event"] = "prompt-task-check";
+        await Start("""{"outcome":"quiet","reason":"確認"}""");
+        var taskPrompt = File.ReadAllText(Path.Combine(fx.DataRoot, "events", Outreach.ComputeEventId(fx.Remote, "main", "task-advisor", "prompt-task-check"), "agent", "round-1", "prompt.md"));
+        Expect(taskPrompt.Contains("notion-fetch", StringComparison.Ordinal)
+            && taskPrompt.Contains("判断担当自身のNotion連携で対象を読めるなら自分で読み", StringComparison.Ordinal)
+            && taskPrompt.Contains("notion-question", StringComparison.Ordinal),
+            "task prompt missing Notion self-first vs Bot-fallback boundary");
+
+        flags["bot"] = "x-post-watcher";
+        flags["event"] = "prompt-x-check";
+        await Start("""{"outcome":"quiet","reason":"確認"}""");
+        var xPrompt = File.ReadAllText(Path.Combine(fx.DataRoot, "events", Outreach.ComputeEventId(fx.Remote, "main", "x-post-watcher", "prompt-x-check"), "agent", "round-1", "prompt.md"));
+        Expect(xPrompt.Contains("Xの投稿検索", StringComparison.Ordinal)
+            && xPrompt.Contains("本人のXブックマーク読取", StringComparison.Ordinal)
+            && xPrompt.Contains("本人のXいいね読取", StringComparison.Ordinal)
+            && xPrompt.Contains("公開投稿検索も、その受付で必要な対象・範囲を判断担当自身の検索・取得手段", StringComparison.Ordinal),
+            "x prompt missing source/operation distinction or public-search self-first boundary");
+
+        var refWorkspace = Path.Combine(fx.Root, "ref-check");
+        Directory.CreateDirectory(Path.Combine(refWorkspace, "docs"));
+        Directory.CreateDirectory(Path.Combine(refWorkspace, "bots", "digest-advisor"));
+        Directory.CreateDirectory(Path.Combine(refWorkspace, "bots", "x-post-watcher"));
+        Directory.CreateDirectory(Path.Combine(refWorkspace, "shared", "evidence"));
+        File.WriteAllText(Path.Combine(refWorkspace, "docs", "recommendation-operation.md"), "legacy");
+        File.WriteAllText(Path.Combine(refWorkspace, "bots", "digest-advisor", "introduction.md"), "intro");
+        File.WriteAllText(Path.Combine(refWorkspace, "bots", "x-post-watcher", "introduction.md"), "intro");
+        File.WriteAllText(Path.Combine(refWorkspace, "shared", "evidence", "note.md"), "note");
+        File.WriteAllText(Path.Combine(refWorkspace, "shared", "evidence", "ignored.txt"), "skip");
+        var digestRefs = fx.Catalog.ReferencePaths(fx.Catalog.GetBot("digest-advisor"), refWorkspace).ToArray();
+        Expect(!digestRefs.Contains("docs/recommendation-operation.md"), "digest ReferencePaths leaked legacy doc");
+        Expect(digestRefs.Contains("bots/digest-advisor/introduction.md") && digestRefs.Contains("shared/evidence/note.md") && !digestRefs.Contains("shared/evidence/ignored.txt"),
+            "digest ReferencePaths did not filter files/extensions accurately");
+
+        // Pre-cutover in-flight legacy operation must still complete via result + re-judgment.
+        flags["bot"] = "digest-advisor";
+        flags["event"] = "inflight-legacy-fetch";
+        var inflightId = Outreach.ComputeEventId(fx.Remote, "main", "digest-advisor", "inflight-legacy-fetch");
+        var inflightDir = Path.Combine(fx.DataRoot, "events", inflightId);
+        Directory.CreateDirectory(inflightDir);
+        File.WriteAllText(Path.Combine(inflightDir, "input.txt"), "事前受付");
+        var inflightState = new JsonObject
+        {
+            ["phase"] = "waiting",
+            ["step"] = 1,
+            ["trigger"] = "routine",
+            ["backend"] = "openclaw",
+            ["outcome"] = "operation",
+            ["operation_id"] = $"{inflightId}-1",
+            ["operation"] = new JsonObject
+            {
+                ["capability_id"] = "news-fetch",
+                ["arguments"] = new JsonObject()
+            }
+        };
+        File.WriteAllText(Path.Combine(inflightDir, "state.json"), JsonHelp.Write(inflightState));
+        flags["result-file"] = Path.Combine(fx.Root, "inflight-receipt.json");
+        File.WriteAllText(flags["result-file"], new JsonObject
+        {
+            ["operation_id"] = $"{inflightId}-1",
+            ["status"] = "unavailable",
+            ["body"] = "empty args"
+        }.ToJsonString());
+        var round2Prompt = "";
+        var recoveredInflight = await Outreach.RunAsync("result", flags, round =>
+        {
+            round2Prompt = File.ReadAllText(Path.Combine(round, "prompt.md"));
+            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"quiet","reason":"別手段で十分確認し見送り"}""");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(recoveredInflight["status"]?.ToString() == "finished" && recoveredInflight["outcome"]?.ToString() == "quiet",
+            "in-flight legacy fetch result recovery failed");
+        Expect(round2Prompt.Contains("unavailable や failed は「検索済みの候補ゼロ」ではない", StringComparison.Ordinal),
+            "step>1 re-judgment prompt missing unavailable/alternative-source guidance");
+
+        // Outreach argument validation rejects missing scoped arguments on notion-fetch and x-fetch.
+        flags["bot"] = "task-advisor";
+        flags["event"] = "outreach-notion-empty-args";
+        var notionEmptyErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
+        {
+            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"operation","reason":"進捗読取","operation":{"capability_id":"notion-fetch","arguments":{}}}""");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        }));
+        Expect(notionEmptyErr.Code == "argument_required", "Outreach accepted empty notion-fetch arguments");
+
+        flags["bot"] = "x-post-watcher";
+        foreach (var (tag, rawDecision) in new (string, string)[]
+        {
+            ("empty", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{}}}"""),
+            ("bad-kind", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"invalid","query":"Codex"}}}"""),
+            ("search-no-query", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"search"}}}"""),
+            ("bookmarks-no-range", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"bookmarks"}}}"""),
+            ("likes-no-range", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"likes"}}}""")
+        })
+        {
+            flags["event"] = "outreach-x-invalid-" + tag;
+            var err = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
+            {
+                File.WriteAllText(Path.Combine(round, "decision.json"), rawDecision);
+                return Task.FromResult(new AgentRun(0, "", "", false));
+            }));
+            Expect(err.Code == "argument_required", "Outreach accepted invalid x-fetch: " + tag);
+        }
+
+        foreach (var (tag, rawDecision) in new (string, string)[]
+        {
+            ("search", """{"outcome":"operation","reason":"検索","operation":{"capability_id":"x-fetch","arguments":{"kind":"search","query":"Codex"}}}"""),
+            ("bookmarks", """{"outcome":"operation","reason":"ブックマーク読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"bookmarks","range":"直近20件"}}}"""),
+            ("likes", """{"outcome":"operation","reason":"いいね読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"likes","range":"過去3日"}}}""")
+        })
+        {
+            flags["event"] = "outreach-x-valid-" + tag;
+            var validOutreach = await Outreach.RunAsync("start", flags, round =>
+            {
+                File.WriteAllText(Path.Combine(round, "decision.json"), rawDecision);
+                return Task.FromResult(new AgentRun(0, "", "", false));
+            });
+            Expect(validOutreach["status"]?.ToString() == "execute" && validOutreach["operation"]?["capability_id"]?.ToString() == "x-fetch",
+                "Outreach rejected valid x-fetch: " + tag);
+        }
+    }
+
+    private sealed class Fixture : IAsyncDisposable
+    {
+        public string Root { get; }
+        public string Remote { get; }
+        public string DataRoot { get; }
+        public string CatalogPath { get; }
+        public BotCatalog Catalog { get; }
+        public RuntimeHost Host { get; }
+        public string NamespaceName => "live";
+
+        private Fixture(string root, string remote, string dataRoot, string catalogPath, BotCatalog catalog, RuntimeHost host)
+        {
+            Root = root;
+            Remote = remote;
+            DataRoot = dataRoot;
+            CatalogPath = catalogPath;
+            Catalog = catalog;
+            Host = host;
+        }
+
+        public static async Task<Fixture> CreateAsync(string name, bool withSubmoduleGitlink = false)
+        {
+            Console.Error.WriteLine("self-test " + name);
+            var root = Path.Combine(Path.GetTempPath(), "bot-runtime-" + name + "-" + Guid.NewGuid().ToString("N")[..8]);
+            var remote = Path.Combine(root, "remote.git");
+            var seed = Path.Combine(root, "seed");
+            var data = Path.Combine(root, "data");
+            var catalogPath = Path.Combine(root, "catalog.json");
+            Directory.CreateDirectory(root);
+            await File.WriteAllTextAsync(catalogPath, SampleCatalogJson(), Utf8);
+            var catalog = BotCatalog.Load(catalogPath);
+            await GitProcess.RequiredAsync(root, "init", "--bare", "-b", "main", remote);
+            Directory.CreateDirectory(seed);
+            await GitProcess.RequiredAsync(seed, "init", "-b", "main");
+            await WriteSeedAsync(seed);
+            var filesToAdd = new List<string>
+            {
+                ".gitattributes",
+                "bots/task-advisor/external-memory/progress.md",
+                "shared/profile.md",
+                "bots/digest-advisor/state.md",
+                "bots/x-post-watcher/state.md"
+            };
+            if (withSubmoduleGitlink)
+            {
+                await WriteAsync(seed, ".gitmodules", "[submodule \"harness\"]\n\tpath = harness\n\turl = https://example.com/harness.git\n");
+                filesToAdd.Add(".gitmodules");
+            }
+            await GitProcess.RequiredAsync(seed, new[] { "add", "--" }.Concat(filesToAdd).ToArray());
+            if (withSubmoduleGitlink)
+            {
+                await GitProcess.RequiredAsync(seed, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,harness");
+            }
+            await GitProcess.RequiredAsync(seed, "commit", "-m", "seed");
+            await GitProcess.RequiredAsync(seed, "remote", "add", "origin", remote);
+            await GitProcess.RequiredAsync(seed, "push", "-u", "origin", "main");
+            await AssertShowMatchesAsync(remote, "shared/profile.md");
+            return new Fixture(root, remote, data, catalogPath, catalog, new RuntimeHost(catalog, data, remote, "main"));
+        }
+
+        private static string SampleCatalogJson() => """
+            {
+              "resources": [
+                {
+                  "resource_id": "task-progress",
+                  "path": "bots/task-advisor/external-memory/progress.md",
+                  "writers": ["task-advisor"]
+                },
+                {
+                  "resource_id": "shared-profile",
+                  "path": "shared/profile.md",
+                  "writers": ["digest-advisor", "x-post-watcher"],
+                  "merge_chat_updates": true
+                },
+                {
+                  "resource_id": "digest-state",
+                  "path": "bots/digest-advisor/state.md",
+                  "writers": ["digest-advisor"]
+                },
+                {
+                  "resource_id": "watcher-state",
+                  "path": "bots/x-post-watcher/state.md",
+                  "writers": ["x-post-watcher"]
+                }
+              ],
+              "bots": [
+                {
+                  "bot_id": "task-advisor",
+                  "outreach": false,
+                  "allow_dot_exchange": true,
+                  "resources": ["task-progress"],
+                  "capabilities": ["notion-question", "notion-fetch", "native-reply"],
+                  "reference_files": ["bots/task-advisor/state.md", "bots/task-advisor/notes.md"]
+                },
+                {
+                  "bot_id": "digest-advisor",
+                  "outreach": true,
+                  "allow_dot_exchange": true,
+                  "resources": ["shared-profile", "digest-state"],
+                  "capabilities": ["hatena-save", "native-reply"],
+                  "capability_descriptions": {
+                    "hatena-save": "起動元Botのはてなブックマーク連携による記事保存。タグ「demo-digest」で保存する。"
+                  },
+                  "peer_bots": ["x-post-watcher"],
+                  "reference_files": ["bots/digest-advisor/introduction.md"],
+                  "reference_directories": [
+                    { "path": "shared/evidence", "extensions": [".md"] }
+                  ]
+                },
+                {
+                  "bot_id": "x-post-watcher",
+                  "outreach": true,
+                  "allow_dot_exchange": false,
+                  "resources": ["shared-profile", "watcher-state"],
+                  "capabilities": ["x-fetch", "native-reply"],
+                  "peer_bots": ["digest-advisor"],
+                  "reference_files": ["bots/x-post-watcher/introduction.md"],
+                  "reference_directories": [
+                    { "path": "shared/evidence", "extensions": [".md"] }
+                  ]
+                }
+              ]
+            }
+            """;
+
+        public AcceptRequest Request(string bot, string environment, string scope, string kind, string text, string source, string? capability) =>
+            new(bot, NamespaceName, environment, scope, kind, source, text, "manual", capability);
+
+        public Task<JsonObject> AcceptAsync(string bot, string environment, string scope, string text, string source) =>
+            Host.AcceptAsync(Request(bot, environment, scope, "message", text, source, null));
+
+        public async Task<Driven> DriveToExecuteAsync(string bot, string text, string source, params (string Key, string Capability, JsonObject Arguments)[] operations)
+        {
+            var scope = bot == "task-advisor" ? "room" : "thread";
+            var accepted = await AcceptAsync(bot, "production", scope, text, source);
+            var action = await Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete", [], operations));
+            Expect(Kind(action) == "execute_operation" || Kind(action) == "present_native_reply", "drive did not publish a handoff: " + action.ToJsonString());
+            return new Driven(Str(accepted, "intake_id"), action);
+        }
+
+        public async Task<Driven> DriveToExecuteAsync(string bot, string text, string source, (string Key, string Capability, string Before, string After) memory, params (string Key, string Capability, JsonObject Arguments)[] operations)
+        {
+            var accepted = await AcceptAsync(bot, "production", "thread", text, source);
+            var action = await Host.SubmitDecisionAsync(Str(accepted, "intake_id"), Decision(accepted, "complete", [Update(memory.Capability, memory.Before, memory.After)], operations));
+            Expect(Kind(action) == "execute_operation", "drive with memory did not hand off: " + action.ToJsonString());
+            return new Driven(Str(accepted, "intake_id"), action);
+        }
+
+        public Task<JsonObject> ResultAsync(string intakeId, JsonObject action, string status, string body) =>
+            Host.ReturnResultAsync(intakeId, Str(action, "operation_id"), ResultJson(action, status, body, NamespaceName, "production"));
+
+        public Task<int> CommitCountAsync() => CountAsync(Remote);
+
+        public async Task<string> ShowAsync(string relative)
+        {
+            var result = await GitProcess.RunAsync(Remote, "show", "main:" + relative);
+            if (result.Code != 0) throw new InvalidOperationException(result.Stdout + result.Stderr);
+            return result.Stdout;
+        }
+
+        public async Task<string> PushFileAsync(string relative, string content)
+        {
+            var side = Path.Combine(Root, "side-" + Guid.NewGuid().ToString("N")[..8]);
+            await GitProcess.RequiredAsync(Root, "clone", Remote, side);
+            var path = Path.Combine(side, relative.Replace('/', Path.DirectorySeparatorChar));
+            if (content.Length == 0)
+            {
+                if (File.Exists(path)) File.Delete(path);
+                await GitProcess.RequiredAsync(side, "add", "-u", "--", relative);
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                await File.WriteAllTextAsync(path, content.Replace("\r\n", "\n", StringComparison.Ordinal), Utf8);
+                await GitProcess.RequiredAsync(side, "add", "--", relative);
+            }
+            await GitProcess.RequiredAsync(side, "commit", "-m", "side " + relative);
+            await GitProcess.RequiredAsync(side, "push", "origin", "HEAD:refs/heads/main");
+            return await GitProcess.RequiredAsync(side, "rev-parse", "HEAD");
+        }
+
+        public void InstallFailOnceHook()
+        {
+            var path = Path.Combine(Remote, "hooks", "pre-receive");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var script = "#!/bin/sh\nif [ -f \"$GIT_DIR/fail-once\" ]; then\n  rm -f \"$GIT_DIR/fail-once\"\n  echo injected publication failure >&2\n  exit 1\nfi\nexit 0\n";
+            File.WriteAllText(path, script, Utf8);
+        }
+
+        public IntakeState Load(string intakeId) =>
+            IntakeState.FromJson(JsonHelp.ParseObject(File.ReadAllText(Path.Combine(DataRoot, "intakes", intakeId + ".json"), Utf8)));
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                if (!Directory.Exists(Root)) return;
+                foreach (var file in Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories))
+                    File.SetAttributes(file, FileAttributes.Normal);
+                Directory.Delete(Root, true);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("temp cleanup failed: " + ex.Message);
+            }
+            await Task.CompletedTask;
+        }
+
+        private static async Task WriteSeedAsync(string seed)
+        {
+            await File.WriteAllTextAsync(Path.Combine(seed, ".gitattributes"), "* -text\n", Utf8);
+            await WriteAsync(seed, "bots/task-advisor/external-memory/progress.md", "# task\n回答済み: 済\n未回答: 未回答印\n");
+            await WriteAsync(seed, "shared/profile.md", "# profile\n関心: 安定\n");
+            await WriteAsync(seed, "bots/digest-advisor/state.md", "# digest\n");
+            await WriteAsync(seed, "bots/x-post-watcher/state.md", "# x\n");
+        }
+
+        private static async Task WriteAsync(string root, string relative, string content)
+        {
+            var path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, content, Utf8);
+        }
+
+        private static async Task AssertShowMatchesAsync(string remote, string relative)
+        {
+            var result = await GitProcess.RunAsync(remote, "show", "main:" + relative);
+            var expected = "# profile\n関心: 安定\n";
+            if (result.Code != 0 || result.Stdout != expected)
+                throw new InvalidOperationException("git show bytes differ from the seeded file. stdout=" + Convert.ToHexString(Utf8.GetBytes(result.Stdout)) + " expected=" + Convert.ToHexString(Utf8.GetBytes(expected)) + " stderr=" + result.Stderr);
+        }
+
+        private static async Task<int> CountAsync(string remote) =>
+            int.Parse(await GitProcess.RequiredAsync(remote, "rev-list", "--count", "main"));
+    }
+
+    private sealed record Driven(string IntakeId, JsonObject Action);
+}

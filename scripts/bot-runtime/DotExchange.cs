@@ -1,0 +1,1437 @@
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace BotRuntime;
+
+// 独立ホスト向けのファイル交換層。受付・判断・記憶・公開・再開は共通 Outreach へ委譲する。
+static class DotExchange
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+
+    public static async Task<JsonObject> RunAsync(
+        Dictionary<string, string> flags,
+        Func<string, Task<AgentRun>>? launch = null,
+        CancellationToken cancellationToken = default,
+        BotCatalog? catalog = null)
+    {
+        string Need(string key) => flags.TryGetValue(key, out var s) && !string.IsNullOrWhiteSpace(s)
+            ? s : throw new RuntimeFailure("usage", "Missing --" + key);
+
+        catalog ??= BotCatalog.Resolve(flags);
+        var supportedDotBots = catalog.Bots
+            .Where(b => b.AllowDotExchange)
+            .Select(b => b.BotId)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var dataRoot = Path.GetFullPath(Need("data-root"));
+        var remote = Need("remote");
+        var branch = flags.GetValueOrDefault("branch", "main");
+        var exchangeDir = flags.TryGetValue("exchange-dir", out var customExchange) && !string.IsNullOrWhiteSpace(customExchange)
+            ? Path.GetFullPath(customExchange)
+            : Path.Combine(dataRoot, "dot-exchange");
+        var mode = flags.GetValueOrDefault("mode", "once");
+        if (mode is not ("once" or "watch"))
+            throw new RuntimeFailure("usage", "Expected --mode once or watch");
+
+        var fallbackSeconds = 300;
+        if (flags.TryGetValue("fallback-seconds", out var fallbackRaw) && (!int.TryParse(fallbackRaw, out fallbackSeconds) || fallbackSeconds < 0))
+            throw new RuntimeFailure("usage", "Expected non-negative --fallback-seconds");
+
+        int? maxSeconds = null;
+        if (flags.TryGetValue("max-seconds", out var maxRaw))
+        {
+            if (!int.TryParse(maxRaw, out var parsedMax) || parsedMax < 1)
+                throw new RuntimeFailure("usage", "Expected positive --max-seconds");
+            maxSeconds = parsedMax;
+        }
+
+        var allowedBots = ParseAllowedBots(catalog, supportedDotBots, flags.GetValueOrDefault("bots"));
+        Directory.CreateDirectory(exchangeDir);
+
+        ExclusiveLock? hostLock = null;
+        try
+        {
+            hostLock = new ExclusiveLock(Path.Combine(dataRoot, "locks", "dot-exchange-host.lock"));
+        }
+        catch (RuntimeFailure ex) when (ex.Code == "lock_held")
+        {
+            return new JsonObject
+            {
+                ["status"] = "busy",
+                ["message"] = "Another dot-exchange host is running."
+            };
+        }
+
+        using (hostLock)
+        {
+            var logPath = Path.Combine(exchangeDir, "host.log.jsonl");
+            var startLog = new JsonObject
+            {
+                ["event"] = "host_started",
+                ["mode"] = mode,
+                ["exchange_dir"] = exchangeDir,
+                ["bots"] = new JsonArray(allowedBots.OrderBy(b => b, StringComparer.Ordinal).Select(b => (JsonNode)b).ToArray()),
+                ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+            };
+            if (mode == "watch")
+            {
+                startLog["watcher"] = "FileSystemWatcher";
+                startLog["fallback_seconds"] = fallbackSeconds;
+            }
+            AppendLog(logPath, startLog);
+
+            if (mode == "once")
+            {
+                var summary = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch);
+                summary["status"] = "ok";
+                summary["mode"] = "once";
+                return summary;
+            }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            ConsoleCancelEventHandler cancelHandler = (_, e) =>
+            {
+                e.Cancel = true;
+                linkedCts.Cancel();
+            };
+            Console.CancelKeyPress += cancelHandler;
+
+            var signal = new SemaphoreSlim(0, 1);
+            int dirty = 0;
+            int watcherError = 0;
+            void SignalWakeup(bool fromError)
+            {
+                if (fromError) Interlocked.Exchange(ref watcherError, 1);
+                if (Interlocked.Exchange(ref dirty, 1) == 0)
+                {
+                    try { signal.Release(); }
+                    catch (SemaphoreFullException) { }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+
+            FileSystemWatcher? watcher = null;
+            try
+            {
+                watcher = CreateWatcher(exchangeDir, SignalWakeup);
+                var deadline = maxSeconds.HasValue ? DateTimeOffset.UtcNow.AddSeconds(maxSeconds.Value) : (DateTimeOffset?)null;
+                int totalProcessed = 0, totalWaiting = 0, totalSkipped = 0, totalErrors = 0, scans = 0;
+                while (!linkedCts.IsCancellationRequested)
+                {
+                    if (Interlocked.Exchange(ref watcherError, 0) == 1)
+                    {
+                        watcher?.Dispose();
+                        Directory.CreateDirectory(exchangeDir);
+                        watcher = CreateWatcher(exchangeDir, SignalWakeup);
+                        AppendLog(logPath, new JsonObject
+                        {
+                            ["event"] = "watcher_recovered",
+                            ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+                        });
+                    }
+
+                    Interlocked.Exchange(ref dirty, 0);
+                    var scan = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch);
+                    scans++;
+                    totalProcessed += scan["processed"]!.GetValue<int>();
+                    totalWaiting += scan["waiting"]!.GetValue<int>();
+                    totalSkipped += scan["skipped"]!.GetValue<int>();
+                    totalErrors += scan["errors"]!.GetValue<int>();
+
+                    if (deadline.HasValue && DateTimeOffset.UtcNow >= deadline.Value) break;
+
+                    if (Volatile.Read(ref dirty) == 1)
+                    {
+                        signal.Wait(0);
+                        try { await Task.Delay(50, linkedCts.Token); }
+                        catch (OperationCanceledException) { break; }
+                        continue;
+                    }
+
+                    var waitTimeout = fallbackSeconds == 0
+                        ? Timeout.InfiniteTimeSpan
+                        : TimeSpan.FromSeconds(fallbackSeconds);
+                    if (deadline.HasValue)
+                    {
+                        var remaining = deadline.Value - DateTimeOffset.UtcNow;
+                        if (remaining <= TimeSpan.Zero) break;
+                        if (waitTimeout == Timeout.InfiniteTimeSpan || remaining < waitTimeout)
+                            waitTimeout = remaining;
+                    }
+
+                    bool signaled;
+                    try
+                    {
+                        signaled = await signal.WaitAsync(waitTimeout, linkedCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    if (signaled)
+                    {
+                        try { await Task.Delay(50, linkedCts.Token); }
+                        catch (OperationCanceledException) { break; }
+                    }
+                    else if (deadline.HasValue && DateTimeOffset.UtcNow >= deadline.Value)
+                    {
+                        break;
+                    }
+                }
+                return new JsonObject
+                {
+                    ["status"] = "ok",
+                    ["mode"] = "watch",
+                    ["scans"] = scans,
+                    ["processed"] = totalProcessed,
+                    ["waiting"] = totalWaiting,
+                    ["skipped"] = totalSkipped,
+                    ["errors"] = totalErrors
+                };
+            }
+            finally
+            {
+                Console.CancelKeyPress -= cancelHandler;
+                if (watcher is not null)
+                {
+                    watcher.EnableRaisingEvents = false;
+                    watcher.Dispose();
+                }
+                signal.Dispose();
+            }
+        }
+    }
+
+    private static bool IsRelevantExchangeFile(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var file = Path.GetFileName(name);
+        return string.Equals(file, "request.json", StringComparison.OrdinalIgnoreCase)
+            || (file.StartsWith("result-", StringComparison.OrdinalIgnoreCase)
+                && file.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static FileSystemWatcher CreateWatcher(string exchangeDir, Action<bool> onWakeup)
+    {
+        var watcher = new FileSystemWatcher(exchangeDir)
+        {
+            IncludeSubdirectories = true,
+            InternalBufferSize = 64 * 1024,
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.CreationTime | NotifyFilters.DirectoryName
+        };
+        watcher.Created += (_, e) => { if (IsRelevantExchangeFile(e.Name)) onWakeup(false); };
+        watcher.Changed += (_, e) => { if (IsRelevantExchangeFile(e.Name)) onWakeup(false); };
+        watcher.Renamed += (_, e) => { if (IsRelevantExchangeFile(e.Name)) onWakeup(false); };
+        watcher.Error += (_, _) => onWakeup(true);
+        watcher.EnableRaisingEvents = true;
+        return watcher;
+    }
+
+    private static HashSet<string> ParseAllowedBots(BotCatalog catalog, HashSet<string> supportedDotBots, string? raw)
+    {
+        if (raw is null)
+        {
+            if (supportedDotBots.Count == 0)
+                throw new RuntimeFailure("usage", "No bots have allow_dot_exchange=true in the catalog.");
+            return new HashSet<string>(supportedDotBots, StringComparer.Ordinal);
+        }
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new RuntimeFailure("usage", "Expected non-empty --bots list.");
+        var bots = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var part in raw.Split(',', StringSplitOptions.TrimEntries))
+        {
+            if (string.IsNullOrEmpty(part))
+                throw new RuntimeFailure("usage", "Empty bot entry in --bots.");
+            _ = catalog.GetBot(part);
+            if (!supportedDotBots.Contains(part))
+                throw new RuntimeFailure("usage", $"Bot '{part}' is not supported by dot-exchange; allowed: {string.Join(", ", supportedDotBots.OrderBy(b => b, StringComparer.Ordinal))}");
+            bots.Add(part);
+        }
+        return bots;
+    }
+
+    private static async Task<JsonObject> ScanOnceAsync(
+        BotCatalog catalog,
+        string dataRoot,
+        string remote,
+        string branch,
+        string exchangeDir,
+        HashSet<string> allowedBots,
+        string logPath,
+        Func<string, Task<AgentRun>>? launch)
+    {
+        int processed = 0, waiting = 0, skipped = 0, errors = 0;
+        foreach (var reqDir in Directory.EnumerateDirectories(exchangeDir).OrderBy(p => p, StringComparer.Ordinal))
+        {
+            var outcome = await ProcessDirectoryAsync(catalog, reqDir, dataRoot, remote, branch, allowedBots, logPath, launch);
+            switch (outcome)
+            {
+                case DirectoryOutcome.Processed: processed++; break;
+                case DirectoryOutcome.Waiting: waiting++; break;
+                case DirectoryOutcome.Skipped: skipped++; break;
+                case DirectoryOutcome.Error: errors++; break;
+            }
+        }
+        return new JsonObject
+        {
+            ["processed"] = processed,
+            ["waiting"] = waiting,
+            ["skipped"] = skipped,
+            ["errors"] = errors
+        };
+    }
+
+    private enum DirectoryOutcome { Processed, Waiting, Skipped, Error }
+
+    private static async Task<DirectoryOutcome> ProcessDirectoryAsync(
+        BotCatalog catalog,
+        string reqDir,
+        string dataRoot,
+        string remote,
+        string branch,
+        HashSet<string> allowedBots,
+        string logPath,
+        Func<string, Task<AgentRun>>? launch)
+    {
+        var reqKey = Path.GetFileName(reqDir);
+        var requestPath = Path.Combine(reqDir, "request.json");
+        if (!File.Exists(requestPath)) return DirectoryOutcome.Skipped;
+
+        var responsePath = Path.Combine(reqDir, "response.json");
+        string? existingState = null;
+        JsonObject? existingResponse = null;
+        if (File.Exists(responsePath))
+        {
+            try
+            {
+                existingResponse = JsonHelp.ParseObject(File.ReadAllText(responsePath));
+                existingState = existingResponse["state"]?.GetValue<string>();
+            }
+            catch (Exception)
+            {
+                existingState = "corrupted";
+            }
+        }
+
+        if (existingState is "finished" or "error") return DirectoryOutcome.Skipped;
+
+        if (existingState is "execute" or "waiting" && existingResponse is not null)
+        {
+            var existingOpId = existingResponse["operation_id"]?.GetValue<string>();
+            var existingResultFile = existingResponse["result_file"]?.GetValue<string>()
+                ?? (existingOpId is not null ? $"result-{existingOpId}.json" : null);
+            if (!string.IsNullOrWhiteSpace(existingResultFile))
+            {
+                try
+                {
+                    var existingResultPath = PathSafety.Combine(reqDir, existingResultFile);
+                    if (!File.Exists(existingResultPath)) return DirectoryOutcome.Waiting;
+                }
+                catch (RuntimeFailure ex)
+                {
+                    WriteError(responsePath, logPath, reqKey, "validate", ex.Code, ex.Message, null);
+                    return DirectoryOutcome.Error;
+                }
+            }
+        }
+
+        string bot, trigger, eventKey, text;
+        string? replyTo, timeoutStr = null;
+        try
+        {
+            JsonObject req;
+            try { req = JsonHelp.ParseObject(File.ReadAllText(requestPath)); }
+            catch (Exception ex) { throw new RuntimeFailure("invalid_request", "Malformed request.json: " + ex.Message); }
+
+            string NeedReq(string name)
+            {
+                try { return JsonHelp.RequiredString(req, name); }
+                catch (RuntimeFailure ex) { throw new RuntimeFailure("invalid_request", ex.Message); }
+            }
+
+            bot = NeedReq("bot");
+            trigger = NeedReq("trigger");
+            eventKey = NeedReq("event");
+            text = NeedReq("text");
+            if (trigger is not ("chat" or "routine"))
+                throw new RuntimeFailure("invalid_request", "Expected trigger 'chat' or 'routine'.");
+
+            try { replyTo = JsonHelp.OptionalString(req, "reply_to"); }
+            catch (RuntimeFailure ex) { throw new RuntimeFailure("invalid_request", ex.Message); }
+            if (string.IsNullOrWhiteSpace(replyTo)) replyTo = null;
+
+            if (req.TryGetPropertyValue("timeout_seconds", out var timeoutNode) && timeoutNode is not null)
+            {
+                if (timeoutNode is not JsonValue tv || !tv.TryGetValue<int>(out var seconds) || seconds < 1)
+                    throw new RuntimeFailure("invalid_request", "Expected positive integer timeout_seconds.");
+                timeoutStr = seconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+        catch (RuntimeFailure ex)
+        {
+            WriteError(responsePath, logPath, reqKey, "validate", ex.Code, ex.Message, null);
+            return DirectoryOutcome.Error;
+        }
+
+        if (!allowedBots.Contains(bot))
+        {
+            WriteError(responsePath, logPath, reqKey, "validate", "bot_not_allowed",
+                $"Bot '{bot}' is not permitted on dot-exchange.", null);
+            return DirectoryOutcome.Error;
+        }
+
+        var currentStage = "validate";
+        try
+        {
+            var snapshot = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+            if (snapshot.Phase != "new")
+            {
+                if (!string.Equals(snapshot.Trigger, trigger, StringComparison.Ordinal) ||
+                    !string.Equals(snapshot.ReplyTo, replyTo, StringComparison.Ordinal) ||
+                    !string.Equals(snapshot.InputText, text, StringComparison.Ordinal))
+                {
+                    WriteError(responsePath, logPath, reqKey, "validate", "event_conflict",
+                        "Event already contains a different input, trigger, or reply_to.", snapshot);
+                    return DirectoryOutcome.Error;
+                }
+            }
+
+            var intakeInputPath = Path.Combine(reqDir, "intake-input.txt");
+            if (!File.Exists(intakeInputPath) || File.ReadAllText(intakeInputPath) != text)
+                WriteTextAtomic(intakeInputPath, text);
+
+            var commonFlags = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["data-root"] = dataRoot,
+                ["remote"] = remote,
+                ["branch"] = branch,
+                ["bot"] = bot,
+                ["event"] = eventKey
+            };
+            var startFlags = new Dictionary<string, string>(commonFlags, StringComparer.Ordinal)
+            {
+                ["backend"] = "openclaw",
+                ["trigger"] = trigger,
+                ["text-file"] = intakeInputPath
+            };
+            if (replyTo is not null) startFlags["reply-to"] = replyTo;
+            if (timeoutStr is not null) startFlags["timeout-seconds"] = timeoutStr;
+
+            JsonObject response;
+            switch (snapshot.Phase)
+            {
+                case "finished":
+                    response = BuildFinished(snapshot.EventId, snapshot.Step, snapshot.Outcome, snapshot.OperationId, snapshot.DeliveryStatus, snapshot.DeliveryReference);
+                    WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                    return DirectoryOutcome.Processed;
+
+                case "agent_failed":
+                case "decision_missing":
+                case "decision_invalid":
+                    currentStage = "recover";
+                    WriteError(responsePath, logPath, reqKey, "recover", snapshot.Phase,
+                        $"Event stopped in Outreach phase '{snapshot.Phase}'.", snapshot);
+                    return DirectoryOutcome.Error;
+
+                case "waiting":
+                {
+                    var opId = snapshot.OperationId ?? throw new RuntimeFailure("invalid_state", "Waiting event has no operation_id.");
+                    var resultFile = $"result-{opId}.json";
+                    var startedFile = $"started-{opId}.json";
+                    var resultPath = PathSafety.Combine(reqDir, resultFile);
+                    var startedPath = PathSafety.Combine(reqDir, startedFile);
+
+                    if (File.Exists(resultPath))
+                    {
+                        if (!File.Exists(startedPath))
+                        {
+                            WriteError(responsePath, logPath, reqKey, "result", "missing_started_marker",
+                                "Cannot accept result before started marker exists: " + startedFile, snapshot);
+                            return DirectoryOutcome.Error;
+                        }
+                        currentStage = "result";
+                        WriteProcessing(responsePath, snapshot.EventId, "result", snapshot.Step, opId);
+                        var res = await Outreach.RunAsync("result", WithFlag(commonFlags, "result-file", resultPath), launch, catalog);
+                        var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+                        response = FromOutreachResult(res, after);
+                        WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                        return DirectoryOutcome.Processed;
+                    }
+
+                    if (File.Exists(startedPath))
+                    {
+                        currentStage = "recover";
+                        response = new JsonObject
+                        {
+                            ["state"] = "waiting",
+                            ["event_id"] = snapshot.EventId,
+                            ["step"] = snapshot.Step,
+                            ["operation_id"] = opId,
+                            ["operation"] = null,
+                            ["result_file"] = resultFile,
+                            ["started_file"] = startedFile,
+                            ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+                        };
+                        WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                        return DirectoryOutcome.Waiting;
+                    }
+
+                    if (existingState == "processing")
+                    {
+                        currentStage = "recover";
+                        response = BuildExecute(snapshot.EventId, snapshot.Step, opId, snapshot.Operation);
+                        WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                        return DirectoryOutcome.Processed;
+                    }
+
+                    WriteError(responsePath, logPath, reqKey, "validate", "handoff_already_issued",
+                        "Operation was already handed off for this event.", snapshot);
+                    return DirectoryOutcome.Error;
+                }
+
+                case "new":
+                case "preparing":
+                {
+                    currentStage = "start";
+                    WriteProcessing(responsePath, snapshot.EventId, "start", snapshot.Step, null);
+                    var res = await Outreach.RunAsync("start", startFlags, launch, catalog);
+                    var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+                    response = FromOutreachResult(res, after);
+                    WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                    return DirectoryOutcome.Processed;
+                }
+
+                case "publishing":
+                {
+                    currentStage = "publish";
+                    WriteProcessing(responsePath, snapshot.EventId, "publish", snapshot.Step, snapshot.OperationId);
+                    var pub = await Outreach.RunAsync("publish", commonFlags, launch, catalog);
+                    if (pub["status"]?.ToString() == "ready")
+                    {
+                        currentStage = "recover";
+                        var cont = await Outreach.RunAsync("start", startFlags, launch, catalog);
+                        var afterReady = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+                        response = FromOutreachResult(cont, afterReady);
+                    }
+                    else
+                    {
+                        var afterPub = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+                        response = FromOutreachResult(pub, afterPub);
+                    }
+                    WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                    return DirectoryOutcome.Processed;
+                }
+
+                case "ready":
+                {
+                    currentStage = "recover";
+                    WriteProcessing(responsePath, snapshot.EventId, "recover", snapshot.Step, snapshot.OperationId);
+                    var cont = await Outreach.RunAsync("start", startFlags, launch, catalog);
+                    var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+                    response = FromOutreachResult(cont, after);
+                    WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                    return DirectoryOutcome.Processed;
+                }
+
+                case "judging":
+                {
+                    currentStage = "recover";
+                    WriteProcessing(responsePath, snapshot.EventId, "recover", snapshot.Step, snapshot.OperationId);
+                    var rec = await Outreach.RunAsync("start", WithFlag(startFlags, "recover-gateway", "true"), launch, catalog);
+                    var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+                    response = FromOutreachResult(rec, after);
+                    WriteResponseAtomic(responsePath, logPath, reqKey, response);
+                    return DirectoryOutcome.Processed;
+                }
+
+                default:
+                    throw new RuntimeFailure("invalid_state", "Unsupported Outreach phase: " + snapshot.Phase);
+            }
+        }
+        catch (Exception ex)
+        {
+            Outreach.EventSnapshot? afterFailure = null;
+            try { afterFailure = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey); }
+            catch (Exception) { }
+
+            var errorCode = ex is RuntimeFailure rf ? rf.Code : "host_error";
+            WriteError(responsePath, logPath, reqKey, currentStage, errorCode, ex.Message, afterFailure);
+            return DirectoryOutcome.Error;
+        }
+    }
+
+    private static Dictionary<string, string> WithFlag(Dictionary<string, string> source, string key, string value) =>
+        new(source, StringComparer.Ordinal) { [key] = value };
+
+    private static JsonObject FromOutreachResult(JsonObject result, Outreach.EventSnapshot snapshot)
+    {
+        var status = result["status"]?.GetValue<string>();
+        if (status == "execute")
+        {
+            var opId = JsonHelp.RequiredString(result, "operation_id");
+            return BuildExecute(snapshot.EventId, snapshot.Step, opId, result["operation"] as JsonObject);
+        }
+        if (status == "finished")
+        {
+            var outcome = result["outcome"]?.GetValue<string>() ?? snapshot.Outcome;
+            return BuildFinished(snapshot.EventId, snapshot.Step, outcome, snapshot.OperationId, snapshot.DeliveryStatus, snapshot.DeliveryReference);
+        }
+        throw new RuntimeFailure("unexpected_status", "Unexpected Outreach response status: " + (status ?? "(null)"));
+    }
+
+    private static JsonObject BuildExecute(string eventId, int step, string opId, JsonObject? operation) => new()
+    {
+        ["state"] = "execute",
+        ["event_id"] = eventId,
+        ["step"] = step,
+        ["operation_id"] = opId,
+        ["operation"] = operation?.DeepClone(),
+        ["result_file"] = $"result-{opId}.json",
+        ["started_file"] = $"started-{opId}.json",
+        ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+    };
+
+    private static JsonObject BuildFinished(
+        string eventId,
+        int step,
+        string? outcome,
+        string? lastOperationId,
+        string? deliveryStatus,
+        string? deliveryReference) => new()
+    {
+        ["state"] = "finished",
+        ["event_id"] = eventId,
+        ["step"] = step,
+        ["outcome"] = outcome is null ? null : JsonValue.Create(outcome),
+        ["last_operation_id"] = lastOperationId is null ? null : JsonValue.Create(lastOperationId),
+        ["delivery_status"] = deliveryStatus is null ? null : JsonValue.Create(deliveryStatus),
+        ["delivery_reference"] = deliveryReference is null ? null : JsonValue.Create(deliveryReference),
+        ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+    };
+
+    private static void WriteProcessing(string responsePath, string eventId, string stage, int step, string? operationId)
+    {
+        var json = new JsonObject
+        {
+            ["state"] = "processing",
+            ["event_id"] = eventId,
+            ["stage"] = stage,
+            ["step"] = step,
+            ["operation_id"] = operationId is null ? null : JsonValue.Create(operationId),
+            ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        WriteTextAtomic(responsePath, JsonHelp.Write(json));
+    }
+
+    private static void WriteResponseAtomic(string responsePath, string logPath, string reqKey, JsonObject response)
+    {
+        WriteTextAtomic(responsePath, JsonHelp.Write(response));
+        AppendLog(logPath, new JsonObject
+        {
+            ["event"] = "response_written",
+            ["req_key"] = reqKey,
+            ["state"] = response["state"]?.DeepClone(),
+            ["event_id"] = response["event_id"]?.DeepClone(),
+            ["step"] = response["step"]?.DeepClone(),
+            ["operation_id"] = response["operation_id"]?.DeepClone(),
+            ["outcome"] = response["outcome"]?.DeepClone(),
+            ["delivery_status"] = response["delivery_status"]?.DeepClone(),
+            ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        });
+    }
+
+    private static void WriteError(
+        string responsePath,
+        string logPath,
+        string reqKey,
+        string stage,
+        string errorCode,
+        string errorMessage,
+        Outreach.EventSnapshot? snapshot)
+    {
+        var json = new JsonObject
+        {
+            ["state"] = "error",
+            ["stage"] = stage,
+            ["error_code"] = errorCode,
+            ["error_message"] = errorMessage,
+            ["event_id"] = snapshot is null ? null : JsonValue.Create(snapshot.EventId),
+            ["outreach_phase"] = snapshot is null ? null : JsonValue.Create(snapshot.Phase),
+            ["step"] = snapshot is null ? null : JsonValue.Create(snapshot.Step),
+            ["operation_id"] = snapshot?.OperationId is null ? null : JsonValue.Create(snapshot.OperationId),
+            ["gateway_session_key"] = snapshot?.GatewaySessionKey is null ? null : JsonValue.Create(snapshot.GatewaySessionKey),
+            ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        WriteTextAtomic(responsePath, JsonHelp.Write(json));
+        AppendLog(logPath, new JsonObject
+        {
+            ["event"] = "directory_error",
+            ["req_key"] = reqKey,
+            ["stage"] = stage,
+            ["error_code"] = errorCode,
+            ["error_message"] = errorMessage,
+            ["outreach_phase"] = snapshot?.Phase,
+            ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        });
+    }
+
+    private static void WriteTextAtomic(string targetPath, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        var tempPath = targetPath + ".tmp";
+        File.WriteAllText(tempPath, content.Replace("\r\n", "\n", StringComparison.Ordinal), Utf8NoBom);
+        File.Move(tempPath, targetPath, overwrite: true);
+    }
+
+    private static void AppendLog(string logPath, JsonObject entry)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+        File.AppendAllText(logPath, entry.ToJsonString() + "\n", Utf8NoBom);
+    }
+
+    public static async Task SelfTestAsync()
+    {
+        await TestTaskScheduledAndChatRoundTripAsync();
+        await TestDigestScheduledChatAndDeliveryAsync();
+        await TestBotCapAndErrorIsolationAsync();
+        await TestRecoveryAndInFlightPreservationAsync();
+    }
+
+    private static async Task TestTaskScheduledAndChatRoundTripAsync()
+    {
+        await using var fx = await TestFixture.CreateAsync("task");
+        var schedKey = fx.ReqKey("task-advisor", "sched-task-1");
+        fx.WriteRequest("task-advisor", "routine", "sched-task-1", "プロジェクトAの定期判断");
+
+        var round = 0;
+        var scan1 = await fx.ScanAsync(r =>
+        {
+            round++;
+            var op = """{"outcome":"operation","reason":"進捗確認","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""";
+            File.WriteAllText(Path.Combine(r, "decision.json"), op, Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(scan1["processed"]!.GetValue<int>() == 1, "task scan1 processed mismatch");
+
+        var resp1 = fx.ReadResponse(schedKey);
+        Expect(resp1["state"]?.GetValue<string>() == "execute", "expected execute for notion-fetch");
+        var opId1 = resp1["operation_id"]!.GetValue<string>();
+        Expect(resp1["result_file"]?.GetValue<string>() == $"result-{opId1}.json", "result_file mismatch");
+        Expect(resp1["started_file"]?.GetValue<string>() == $"started-{opId1}.json", "started_file mismatch");
+
+        // Waiting scan while result does not exist yet must not invoke model.
+        var scanWait = await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked while waiting"));
+        Expect(scanWait["waiting"]!.GetValue<int>() == 1, "expected waiting count 1");
+
+        fx.WriteStarted(schedKey, resp1["started_file"]!.GetValue<string>(), opId1, "notion-fetch");
+        fx.WriteResult(schedKey, resp1["result_file"]!.GetValue<string>(), new JsonObject
+        {
+            ["operation_id"] = opId1,
+            ["status"] = "succeeded",
+            ["body"] = "マイルストーン: 3/5"
+        });
+
+        var scan2 = await fx.ScanAsync(r =>
+        {
+            round++;
+            var workspace = Path.Combine(Path.GetDirectoryName(r)!, "workspace");
+            var eventId = fx.EventId("task-advisor", "sched-task-1");
+            var resultJson = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(workspace, $"bots/task-advisor/events/{eventId}/result-1.json")));
+            Expect(resultJson["body"]?.GetValue<string>() == "マイルストーン: 3/5",
+                "round 2 did not receive fetch result");
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"notify","reason":"進捗案内","operation":{"capability_id":"native-reply","arguments":{"body":"マイルストーンが残り2件です。"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(scan2["processed"]!.GetValue<int>() == 1 && round == 2, "task scan2 failed");
+
+        var resp2 = fx.ReadResponse(schedKey);
+        Expect(resp2["state"]?.GetValue<string>() == "execute", "expected execute for native-reply");
+        var opId2 = resp2["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(schedKey, resp2["started_file"]!.GetValue<string>(), opId2, "native-reply");
+        fx.WriteResult(schedKey, resp2["result_file"]!.GetValue<string>(), new JsonObject
+        {
+            ["operation_id"] = opId2,
+            ["status"] = "prepared"
+        });
+
+        var scan3 = await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked on reply result"));
+        Expect(scan3["processed"]!.GetValue<int>() == 1, "task scan3 failed");
+        var resp3 = fx.ReadResponse(schedKey);
+        Expect(resp3["state"]?.GetValue<string>() == "finished"
+            && resp3["outcome"]?.GetValue<string>() == "notify"
+            && resp3["last_operation_id"]?.GetValue<string>() == opId2
+            && resp3["delivery_status"]?.GetValue<string>() == "prepared"
+            && resp3["delivery_reference"] is null,
+            "unexpected finished response: " + resp3.ToJsonString());
+
+        var taskEvent = fx.EventId("task-advisor", "sched-task-1");
+        foreach (var file in new[] { "input.txt", "decision-1.json", "result-1.json", "decision-2.json", "result-2.json" })
+            Expect((await fx.ShowAsync($"bots/task-advisor/events/{taskEvent}/{file}")).Length > 0, "missing published " + file);
+
+        // Terminal directory skipped in O(1).
+        var scan4 = await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked on skipped"));
+        Expect(scan4["skipped"]!.GetValue<int>() == 1, "finished directory was not skipped");
+
+        // Chat correction updates memory, then independent scheduled sees it and finishes quiet.
+        var chatKey = fx.ReqKey("task-advisor", "chat-corr-1");
+        fx.WriteRequest("task-advisor", "chat", "chat-corr-1", "マイルストーンは5件完了しました");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"updated","reason":"本人訂正","memory_updates":[{"resource_id":"task-progress","before":"マイルストーン: 3/5","after":"マイルストーン: 5/5","sources":["intake"]}]}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var chatResp = fx.ReadResponse(chatKey);
+        Expect(chatResp["state"]?.GetValue<string>() == "finished" && chatResp["outcome"]?.GetValue<string>() == "updated", "chat update did not finish");
+        Expect((await fx.ShowAsync("bots/task-advisor/external-memory/progress.md")).Contains("マイルストーン: 5/5"), "memory update not published");
+
+        var sched2Key = fx.ReqKey("task-advisor", "sched-task-2");
+        fx.WriteRequest("task-advisor", "routine", "sched-task-2", "次回のプロジェクトA定期判断");
+        await fx.ScanAsync(r =>
+        {
+            var workspace = Path.Combine(Path.GetDirectoryName(r)!, "workspace");
+            Expect(File.ReadAllText(Path.Combine(workspace, "bots/task-advisor/external-memory/progress.md")).Contains("マイルストーン: 5/5"),
+                "subsequent scheduled run did not read updated memory");
+            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"目標到達"}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var sched2Resp = fx.ReadResponse(sched2Key);
+        Expect(sched2Resp["state"]?.GetValue<string>() == "finished"
+            && sched2Resp["outcome"]?.GetValue<string>() == "quiet"
+            && sched2Resp["delivery_status"] is null, "sched-task-2 did not finish quiet");
+    }
+
+    private static async Task TestDigestScheduledChatAndDeliveryAsync()
+    {
+        await using var fx = await TestFixture.CreateAsync("digest");
+        var qKey = fx.ReqKey("digest-advisor", "digest-sched-quiet");
+        fx.WriteRequest("digest-advisor", "routine", "digest-sched-quiet", "朝のダイジェスト定期");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"候補なし"}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(fx.ReadResponse(qKey)["outcome"]?.GetValue<string>() == "quiet", "digest quiet failed");
+
+        // Day 1 prepared notification does not block Day 2 independent recommendation.
+        var day1Key = fx.ReqKey("digest-advisor", "digest-day-1");
+        fx.WriteRequest("digest-advisor", "routine", "digest-day-1", "1日目のダイジェスト定期");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"notify","reason":"新着記事","operation":{"capability_id":"native-reply","arguments":{"body":"N20261204-01 https://example.org/day1"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var day1Op = fx.ReadResponse(day1Key)["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(day1Key, $"started-{day1Op}.json", day1Op, "native-reply");
+        fx.WriteResult(day1Key, $"result-{day1Op}.json", new JsonObject { ["operation_id"] = day1Op, ["status"] = "prepared" });
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked on day1 result"));
+        var day1Fin = fx.ReadResponse(day1Key);
+        Expect(day1Fin["state"]?.GetValue<string>() == "finished" && day1Fin["delivery_status"]?.GetValue<string>() == "prepared", "day1 prepared mismatch");
+
+        var day2Key = fx.ReqKey("digest-advisor", "digest-day-2");
+        fx.WriteRequest("digest-advisor", "routine", "digest-day-2", "2日目のダイジェスト定期");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"notify","reason":"翌日記事","operation":{"capability_id":"native-reply","arguments":{"body":"N20261205-01 https://example.org/day2"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(fx.ReadResponse(day2Key)["state"]?.GetValue<string>() == "execute", "day1 prepared blocked day2");
+        var day2Op = fx.ReadResponse(day2Key)["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(day2Key, $"started-{day2Op}.json", day2Op, "native-reply");
+        fx.WriteResult(day2Key, $"result-{day2Op}.json", new JsonObject { ["operation_id"] = day2Op, ["status"] = "prepared" });
+        await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
+
+        // Chat with reply_to confirms Day 1 prepared reply + runs hatena-save + native-reply with delivery_reference.
+        var chatKey = fx.ReqKey("digest-advisor", "digest-chat-1");
+        const string quote = "day1の記事は興味あり。保存して";
+        fx.WriteRequest("digest-advisor", "chat", "digest-chat-1", quote, replyTo: day1Op);
+        await fx.ScanAsync(r =>
+        {
+            var body = "N20261204-01 https://example.org/day1";
+            var dec = new JsonObject
+            {
+                ["outcome"] = "operation",
+                ["reason"] = "明示的な興味ありのため保存",
+                ["confirmation"] = new JsonObject
+                {
+                    ["operation_id"] = day1Op,
+                    ["body_sha256"] = Hashing.Sha256(body),
+                    ["source_quote"] = quote
+                },
+                ["operation"] = new JsonObject
+                {
+                    ["capability_id"] = "hatena-save",
+                    ["arguments"] = new JsonObject { ["url"] = "https://example.org/day1" }
+                }
+            };
+            File.WriteAllText(Path.Combine(r, "decision.json"), dec.ToJsonString(), Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var saveResp = fx.ReadResponse(chatKey);
+        Expect(saveResp["state"]?.GetValue<string>() == "execute" && saveResp["operation"]?["capability_id"]?.GetValue<string>() == "hatena-save", "hatena-save not handed off");
+        var saveOp = saveResp["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(chatKey, $"started-{saveOp}.json", saveOp, "hatena-save");
+        fx.WriteResult(chatKey, saveResp["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = saveOp, ["status"] = "succeeded", ["body"] = "saved" });
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"notify","reason":"保存報告","operation":{"capability_id":"native-reply","arguments":{"body":"ブックマークに保存しました。"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var repResp = fx.ReadResponse(chatKey);
+        var repOp = repResp["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(chatKey, $"started-{repOp}.json", repOp, "native-reply");
+        fx.WriteResult(chatKey, repResp["result_file"]!.GetValue<string>(), new JsonObject
+        {
+            ["operation_id"] = repOp,
+            ["status"] = "succeeded",
+            ["delivery_reference"] = "dot-msg-99"
+        });
+        await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
+        var chatFin = fx.ReadResponse(chatKey);
+        Expect(chatFin["state"]?.GetValue<string>() == "finished"
+            && chatFin["delivery_status"]?.GetValue<string>() == "confirmed"
+            && chatFin["delivery_reference"]?.GetValue<string>() == "dot-msg-99",
+            "confirmed delivery fields missing: " + chatFin.ToJsonString());
+        var history = await fx.ShowAsync("bots/digest-advisor/history.md");
+        Expect(history.Contains("## 受領確認") && history.Contains(day1Op) && history.Contains("delivery_reference: dot-msg-99"),
+            "digest history missing ack or delivery confirmation");
+    }
+
+    private static async Task TestBotCapAndErrorIsolationAsync()
+    {
+        await using var fx = await TestFixture.CreateAsync("cap");
+
+        // --bots rejects bot with allow_dot_exchange=false at startup.
+        var badFlags = new Dictionary<string, string>(fx.Flags) { ["bots"] = "x-post-watcher" };
+        var usageErr = await ThrowsAsync(() => RunAsync(badFlags));
+        Expect(usageErr.Code == "usage", "x-post-watcher was accepted in --bots");
+
+        // Disallowed bot request + malformed request + valid sibling in one scan.
+        var xKey = fx.ReqKey("x-post-watcher", "x-1");
+        fx.WriteRequest("x-post-watcher", "routine", "x-1", "X投稿");
+        var badKey = "malformed-dir";
+        var badDir = Directory.CreateDirectory(Path.Combine(fx.ExchangeDir, badKey)).FullName;
+        File.WriteAllText(Path.Combine(badDir, "request.json"), "{not-json", Utf8NoBom);
+        var validKey = fx.ReqKey("task-advisor", "valid-1");
+        fx.WriteRequest("task-advisor", "routine", "valid-1", "正常依頼");
+
+        var scan = await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"静観"}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(scan["errors"]!.GetValue<int>() == 2 && scan["processed"]!.GetValue<int>() == 1, "error isolation failed: " + scan.ToJsonString());
+        Expect(fx.ReadResponse(xKey)["error_code"]?.GetValue<string>() == "bot_not_allowed", "expected bot_not_allowed");
+        Expect(fx.ReadResponse(badKey)["error_code"]?.GetValue<string>() == "invalid_request", "expected invalid_request");
+        Expect(fx.ReadResponse(validKey)["state"]?.GetValue<string>() == "finished", "valid sibling did not finish");
+
+        // Unregistered/retired capability decision from digest-advisor fails with error_code=capability without affecting siblings.
+        var retiredKey = fx.ReqKey("digest-advisor", "digest-retired-fetch");
+        fx.WriteRequest("digest-advisor", "routine", "digest-retired-fetch", "旧取得能力廃止確認");
+        var retiredScan = await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"operation","reason":"旧操作","operation":{"capability_id":"news-fetch","arguments":{}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(retiredScan["errors"]!.GetValue<int>() == 1, "retired capability did not record error");
+        var retiredResp = fx.ReadResponse(retiredKey);
+        Expect(retiredResp["state"]?.GetValue<string>() == "error" && retiredResp["error_code"]?.GetValue<string>() == "capability",
+            "expected capability error for unregistered capability: " + retiredResp.ToJsonString());
+
+        // Event conflict check when same event submitted with different text.
+        var dupDir = Directory.CreateDirectory(Path.Combine(fx.ExchangeDir, "conflict-dir")).FullName;
+        File.WriteAllText(Path.Combine(dupDir, "request.json"), new JsonObject
+        {
+            ["bot"] = "task-advisor",
+            ["trigger"] = "routine",
+            ["event"] = "valid-1",
+            ["text"] = "別本文"
+        }.ToJsonString(), Utf8NoBom);
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model called on conflict"));
+        Expect(fx.ReadResponse("conflict-dir")["error_code"]?.GetValue<string>() == "event_conflict", "expected event_conflict");
+    }
+
+    private static async Task TestRecoveryAndInFlightPreservationAsync()
+    {
+        await using var fx = await TestFixture.CreateAsync("recovery");
+
+        // 1. preparing recovery on same event and step == 1.
+        var prepKey = fx.ReqKey("task-advisor", "prep-1");
+        fx.WriteRequest("task-advisor", "routine", "prep-1", "準備中断テスト");
+        var movedRemote = fx.Remote + ".offline";
+        Directory.Move(fx.Remote, movedRemote);
+        var prepScan = await fx.ScanAsync(_ => throw new InvalidOperationException("model called while remote offline"));
+        Expect(prepScan["errors"]!.GetValue<int>() == 1, "expected error during offline SnapshotAsync");
+        var prepErr = fx.ReadResponse(prepKey);
+        Expect(prepErr["state"]?.GetValue<string>() == "error" && prepErr["outreach_phase"]?.GetValue<string>() == "preparing",
+            "expected preparing phase recorded: " + prepErr.ToJsonString());
+        Directory.Move(movedRemote, fx.Remote);
+        File.Delete(Path.Combine(fx.ExchangeDir, prepKey, "response.json"));
+        var prepRecover = await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"回復成功"}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(prepRecover["processed"]!.GetValue<int>() == 1, "preparing recovery did not run");
+        var prepDone = fx.ReadResponse(prepKey);
+        Expect(prepDone["state"]?.GetValue<string>() == "finished" && prepDone["step"]!.GetValue<int>() == 1,
+            "preparing recovery incremented step or did not finish");
+
+        // 2. Host crash in waiting before execute written (no started_file) -> materializes execute; duplicate dir -> handoff_already_issued.
+        var crashEvent = "crash-wait-1";
+        var crashInput = Path.Combine(fx.Root, "crash-input.txt");
+        File.WriteAllText(crashInput, "待ち中クラッシュ", Utf8NoBom);
+        await Outreach.RunAsync("start", new Dictionary<string, string>
+        {
+            ["catalog"] = fx.CatalogPath,
+            ["data-root"] = fx.DataRoot,
+            ["remote"] = fx.Remote,
+            ["bot"] = "task-advisor",
+            ["event"] = crashEvent,
+            ["backend"] = "openclaw",
+            ["trigger"] = "routine",
+            ["text-file"] = crashInput
+        }, r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"operation","reason":"取得","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+
+        var ownerKey = fx.ReqKey("task-advisor", crashEvent);
+        fx.WriteRequest("task-advisor", "routine", crashEvent, "待ち中クラッシュ");
+        WriteProcessing(Path.Combine(fx.ExchangeDir, ownerKey, "response.json"), fx.EventId("task-advisor", crashEvent), "start", 1, null);
+
+        var dupWaitKey = "dup-wait-dir";
+        fx.WriteRequestTo(dupWaitKey, "task-advisor", "routine", crashEvent, "待ち中クラッシュ");
+
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model called during waiting recovery"));
+        var ownerResp = fx.ReadResponse(ownerKey);
+        Expect(ownerResp["state"]?.GetValue<string>() == "execute" && ownerResp["operation"]?["capability_id"]?.GetValue<string>() == "notion-fetch",
+            "crash recovery did not materialize execute: " + ownerResp.ToJsonString());
+        Expect(fx.ReadResponse(dupWaitKey)["error_code"]?.GetValue<string>() == "handoff_already_issued",
+            "duplicate dir did not get handoff_already_issued");
+
+        // 3. Host crash when started_file already exists -> recovers as state="waiting", then accepts real result.
+        var opCrash = ownerResp["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(ownerKey, ownerResp["started_file"]!.GetValue<string>(), opCrash, "notion-fetch");
+        WriteProcessing(Path.Combine(fx.ExchangeDir, ownerKey, "response.json"), fx.EventId("task-advisor", crashEvent), "recover", 1, opCrash);
+        var waitRecovery = await fx.ScanAsync(_ => throw new InvalidOperationException("model called during started waiting recovery"));
+        Expect(waitRecovery["waiting"]!.GetValue<int>() == 1, "started_file recovery should yield waiting");
+        var waitResp = fx.ReadResponse(ownerKey);
+        Expect(waitResp["state"]?.GetValue<string>() == "waiting"
+            && waitResp["operation"] is null
+            && waitResp["operation_id"]?.GetValue<string>() == opCrash,
+            "expected state=waiting with null operation: " + waitResp.ToJsonString());
+
+        fx.WriteResult(ownerKey, $"result-{opCrash}.json", new JsonObject { ["operation_id"] = opCrash, ["status"] = "succeeded", ["body"] = "real-notion-data" });
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"実結果で確認完了"}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var recoveredFinal = fx.ReadResponse(ownerKey);
+        Expect(recoveredFinal["state"]?.GetValue<string>() == "finished" && recoveredFinal["outcome"]?.GetValue<string>() == "quiet",
+            "in-flight real result was not accepted after waiting recovery");
+
+        // Owner-written status="unknown" publishes unknown cleanly.
+        var unkKey = fx.ReqKey("task-advisor", "unk-op-1");
+        fx.WriteRequest("task-advisor", "routine", "unk-op-1", "不明テスト");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"operation","reason":"質問","operation":{"capability_id":"notion-question","arguments":{"target":"課題欄","question":"完了しましたか"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var unkOp = fx.ReadResponse(unkKey)["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(unkKey, $"started-{unkOp}.json", unkOp, "notion-question");
+        fx.WriteResult(unkKey, $"result-{unkOp}.json", new JsonObject { ["operation_id"] = unkOp, ["status"] = "unknown", ["body"] = "timed out" });
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"uncertain","reason":"質問結果不明"}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(fx.ReadResponse(unkKey)["outcome"]?.GetValue<string>() == "uncertain", "unknown result did not finish uncertain");
+
+        // 4. publishing fail-once recovery (for both native-reply -> finished and notion-fetch -> round 2).
+        fx.InstallFailOnceHook();
+        var pubReplyKey = fx.ReqKey("digest-advisor", "pub-reply-1");
+        fx.WriteRequest("digest-advisor", "routine", "pub-reply-1", "公開リトライテスト");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"notify","reason":"テスト","operation":{"capability_id":"native-reply","arguments":{"body":"通知本文"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var pubReplyOp = fx.ReadResponse(pubReplyKey)["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(pubReplyKey, $"started-{pubReplyOp}.json", pubReplyOp, "native-reply");
+        fx.WriteResult(pubReplyKey, $"result-{pubReplyOp}.json", new JsonObject { ["operation_id"] = pubReplyOp, ["status"] = "prepared" });
+        File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
+        await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
+        Expect(fx.ReadResponse(pubReplyKey)["error_code"]?.GetValue<string>() == "publication_blocked", "expected publication_blocked");
+        File.Delete(Path.Combine(fx.ExchangeDir, pubReplyKey, "response.json"));
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model called on reply publish recovery"));
+        Expect(fx.ReadResponse(pubReplyKey)["state"]?.GetValue<string>() == "finished"
+            && fx.ReadResponse(pubReplyKey)["delivery_status"]?.GetValue<string>() == "prepared", "reply publish recovery failed");
+
+        var pubFetchKey = fx.ReqKey("task-advisor", "pub-fetch-1");
+        fx.WriteRequest("task-advisor", "routine", "pub-fetch-1", "フェッチ公開リトライ");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"operation","reason":"読取","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var pubFetchOp = fx.ReadResponse(pubFetchKey)["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(pubFetchKey, $"started-{pubFetchOp}.json", pubFetchOp, "notion-fetch");
+        fx.WriteResult(pubFetchKey, $"result-{pubFetchOp}.json", new JsonObject { ["operation_id"] = pubFetchOp, ["status"] = "succeeded", ["body"] = "ok" });
+        File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
+        await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
+        Expect(fx.ReadResponse(pubFetchKey)["error_code"]?.GetValue<string>() == "publication_blocked", "expected fetch publication_blocked");
+        File.Delete(Path.Combine(fx.ExchangeDir, pubFetchKey, "response.json"));
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"再判断完了"}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(fx.ReadResponse(pubFetchKey)["state"]?.GetValue<string>() == "finished", "fetch publish recovery did not enter round 2");
+
+        // 5. judging with missing gateway-session.txt fails cleanly with gateway_history (0 model launches).
+        var judgEvent = "judg-missing-session";
+        var judgInput = Path.Combine(fx.Root, "judg-input.txt");
+        File.WriteAllText(judgInput, "セッション欠損", Utf8NoBom);
+        try
+        {
+            await Outreach.RunAsync("start", new Dictionary<string, string>
+            {
+                ["catalog"] = fx.CatalogPath,
+                ["data-root"] = fx.DataRoot,
+                ["remote"] = fx.Remote,
+                ["bot"] = "task-advisor",
+                ["event"] = judgEvent,
+                ["backend"] = "openclaw",
+                ["trigger"] = "routine",
+                ["text-file"] = judgInput
+            }, _ => throw new InvalidOperationException("simulated crash after judging save"));
+        }
+        catch (InvalidOperationException) { }
+        var judgKey = fx.ReqKey("task-advisor", judgEvent);
+        fx.WriteRequest("task-advisor", "routine", judgEvent, "セッション欠損");
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model launched during judging recovery"));
+        var judgResp = fx.ReadResponse(judgKey);
+        Expect(judgResp["state"]?.GetValue<string>() == "error" && judgResp["error_code"]?.GetValue<string>() == "gateway_history",
+            "expected gateway_history error: " + judgResp.ToJsonString());
+
+        // 6. Result submitted without started marker is rejected with missing_started_marker.
+        var noStartKey = fx.ReqKey("task-advisor", "no-start-1");
+        fx.WriteRequest("task-advisor", "routine", "no-start-1", "開始印欠落テスト");
+        await fx.ScanAsync(r =>
+        {
+            File.WriteAllText(Path.Combine(r, "decision.json"),
+                """{"outcome":"operation","reason":"読取","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""", Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var noStartOp = fx.ReadResponse(noStartKey)["operation_id"]!.GetValue<string>();
+        fx.WriteResult(noStartKey, $"result-{noStartOp}.json", new JsonObject { ["operation_id"] = noStartOp, ["status"] = "succeeded", ["body"] = "bypass" });
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model called on missing_started_marker"));
+        Expect(fx.ReadResponse(noStartKey)["error_code"]?.GetValue<string>() == "missing_started_marker",
+            "result without started marker was accepted");
+
+        // 7. Watch mode wakes up purely via FileSystemWatcher (--fallback-seconds 0) without polling.
+        var badFallback = new Dictionary<string, string>(fx.Flags) { ["mode"] = "watch", ["fallback-seconds"] = "-1" };
+        Expect((await ThrowsAsync(() => RunAsync(badFallback))).Code == "usage", "negative --fallback-seconds accepted");
+
+        var fswKey = fx.ReqKey("task-advisor", "fsw-event-1");
+        var fswReqDir = Directory.CreateDirectory(Path.Combine(fx.ExchangeDir, fswKey)).FullName;
+        var watchFlags = new Dictionary<string, string>(fx.Flags) { ["mode"] = "watch", ["fallback-seconds"] = "0" };
+        using var watchCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var watchTask = RunAsync(watchFlags, r =>
+        {
+            var roundDir = Path.GetFileName(r);
+            var decision = roundDir == "round-1"
+                ? """{"outcome":"operation","reason":"FSW読取","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}"""
+                : """{"outcome":"quiet","reason":"FSW完了"}""";
+            File.WriteAllText(Path.Combine(r, "decision.json"), decision, Utf8NoBom);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        }, watchCts.Token);
+
+        await Task.Delay(150);
+        fx.WriteRequest("task-advisor", "routine", "fsw-event-1", "イベント駆動監視テスト");
+        var fswExec = await WaitForResponseStateAsync(fswReqDir, "execute", TimeSpan.FromSeconds(5), watchCts.Token);
+        var fswOpId = fswExec["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(fswKey, fswExec["started_file"]!.GetValue<string>(), fswOpId, "notion-fetch");
+        fx.WriteResult(fswKey, fswExec["result_file"]!.GetValue<string>(), new JsonObject
+        {
+            ["operation_id"] = fswOpId,
+            ["status"] = "succeeded",
+            ["body"] = "fsw-ok"
+        });
+        var fswDone = await WaitForResponseStateAsync(fswReqDir, "finished", TimeSpan.FromSeconds(5), watchCts.Token);
+        Expect(fswDone["outcome"]?.GetValue<string>() == "quiet", "expected quiet after FSW result");
+
+        watchCts.Cancel();
+        var watchSummary = await watchTask;
+        var scans = watchSummary["scans"]!.GetValue<int>();
+        Expect(watchSummary["status"]?.GetValue<string>() == "ok"
+            && watchSummary["mode"]?.GetValue<string>() == "watch"
+            && watchSummary["processed"]!.GetValue<int>() == 2
+            && scans >= 3 && scans <= 10
+            && watchSummary["skipped"]!.GetValue<int>() >= 1,
+            "unexpected FileSystemWatcher summary: " + watchSummary.ToJsonString());
+
+        // 8. Concurrent host lock returns busy.
+        using (new ExclusiveLock(Path.Combine(fx.DataRoot, "locks", "dot-exchange-host.lock")))
+        {
+            var busy = await RunAsync(fx.Flags);
+            Expect(busy["status"]?.GetValue<string>() == "busy", "expected busy when lock held");
+        }
+    }
+
+    private static async Task<JsonObject> WaitForResponseStateAsync(
+        string reqDir,
+        string targetState,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var respPath = Path.Combine(reqDir, "response.json");
+        using var signal = new SemaphoreSlim(0, 1);
+        using var watcher = new FileSystemWatcher(reqDir, "response.json")
+        {
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.CreationTime
+        };
+        void OnEvent(object _, FileSystemEventArgs __)
+        {
+            try { signal.Release(); }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+        }
+        watcher.Created += OnEvent;
+        watcher.Changed += OnEvent;
+        watcher.Renamed += (_, __) => OnEvent(watcher, new FileSystemEventArgs(WatcherChangeTypes.Renamed, reqDir, "response.json"));
+        watcher.EnableRaisingEvents = true;
+
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (true)
+        {
+            if (File.Exists(respPath))
+            {
+                try
+                {
+                    var parsed = JsonHelp.ParseObject(File.ReadAllText(respPath));
+                    if (parsed["state"]?.GetValue<string>() == targetState) return parsed;
+                }
+                catch (IOException) { }
+                catch (System.Text.Json.JsonException) { }
+            }
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                throw new TimeoutException($"Timed out waiting for response.json state={targetState} in {reqDir}");
+            await signal.WaitAsync(remaining, cancellationToken);
+        }
+    }
+
+    private static void Expect(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException("DotExchange self-test failed: " + message);
+    }
+
+    private static async Task<RuntimeFailure> ThrowsAsync(Func<Task> action)
+    {
+        try { await action(); }
+        catch (RuntimeFailure ex) { return ex; }
+        throw new InvalidOperationException("Expected RuntimeFailure.");
+    }
+
+    private sealed class TestFixture : IAsyncDisposable
+    {
+        public string Root { get; }
+        public string Remote { get; }
+        public string DataRoot { get; }
+        public string ExchangeDir { get; }
+        public string CatalogPath { get; }
+        public Dictionary<string, string> Flags { get; }
+
+        private TestFixture(string root, string remote, string dataRoot, string catalogPath)
+        {
+            Root = root;
+            Remote = remote;
+            DataRoot = dataRoot;
+            ExchangeDir = Path.Combine(dataRoot, "dot-exchange");
+            CatalogPath = catalogPath;
+            Flags = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["catalog"] = catalogPath,
+                ["data-root"] = dataRoot,
+                ["remote"] = remote,
+                ["branch"] = "main",
+                ["mode"] = "once"
+            };
+        }
+
+        public static async Task<TestFixture> CreateAsync(string name)
+        {
+            Console.Error.WriteLine("dot-exchange self-test " + name);
+            var root = Path.Combine(Path.GetTempPath(), "dot-exchange-" + name + "-" + Guid.NewGuid().ToString("N")[..8]);
+            var remote = Path.Combine(root, "remote.git");
+            var seed = Path.Combine(root, "seed");
+            var data = Path.Combine(root, "data");
+            var catalogPath = Path.Combine(root, "catalog.json");
+            Directory.CreateDirectory(root);
+            await File.WriteAllTextAsync(catalogPath, SampleCatalogJson(), Utf8NoBom);
+            await GitProcess.RequiredAsync(root, "init", "--bare", "-b", "main", remote);
+            Directory.CreateDirectory(seed);
+            await GitProcess.RequiredAsync(seed, "init", "-b", "main");
+            await File.WriteAllTextAsync(Path.Combine(seed, ".gitattributes"), "* -text\n", Utf8NoBom);
+            await WriteSeedAsync(seed, "bots/task-advisor/role.md", "# task role\n");
+            await WriteSeedAsync(seed, "bots/task-advisor/external-memory/progress.md", "# task memory\nマイルストーン: 3/5\n");
+            await WriteSeedAsync(seed, "bots/digest-advisor/role.md", "# digest role\n");
+            await WriteSeedAsync(seed, "bots/digest-advisor/state.md", "# digest state\n");
+            await WriteSeedAsync(seed, "bots/digest-advisor/history.md", "# digest history\n");
+            await WriteSeedAsync(seed, "bots/x-post-watcher/role.md", "# x role\n");
+            await WriteSeedAsync(seed, "bots/x-post-watcher/state.md", "# x state\n");
+            await WriteSeedAsync(seed, "bots/x-post-watcher/history.md", "# x history\n");
+            await WriteSeedAsync(seed, "shared/profile.md", "# profile\n関心: AI\n");
+            await GitProcess.RequiredAsync(seed, "add", "-A");
+            await GitProcess.RequiredAsync(seed, "commit", "-m", "seed");
+            await GitProcess.RequiredAsync(seed, "remote", "add", "origin", remote);
+            await GitProcess.RequiredAsync(seed, "push", "-u", "origin", "main");
+            return new TestFixture(root, remote, data, catalogPath);
+        }
+
+        private static string SampleCatalogJson() => """
+            {
+              "resources": [
+                {
+                  "resource_id": "task-progress",
+                  "path": "bots/task-advisor/external-memory/progress.md",
+                  "writers": ["task-advisor"]
+                },
+                {
+                  "resource_id": "shared-profile",
+                  "path": "shared/profile.md",
+                  "writers": ["digest-advisor", "x-post-watcher"],
+                  "merge_chat_updates": true
+                },
+                {
+                  "resource_id": "digest-state",
+                  "path": "bots/digest-advisor/state.md",
+                  "writers": ["digest-advisor"]
+                },
+                {
+                  "resource_id": "watcher-state",
+                  "path": "bots/x-post-watcher/state.md",
+                  "writers": ["x-post-watcher"]
+                }
+              ],
+              "bots": [
+                {
+                  "bot_id": "task-advisor",
+                  "outreach": false,
+                  "allow_dot_exchange": true,
+                  "resources": ["task-progress"],
+                  "capabilities": ["notion-question", "notion-fetch", "native-reply"]
+                },
+                {
+                  "bot_id": "digest-advisor",
+                  "outreach": true,
+                  "allow_dot_exchange": true,
+                  "resources": ["shared-profile", "digest-state"],
+                  "capabilities": ["hatena-save", "native-reply"],
+                  "peer_bots": ["x-post-watcher"]
+                },
+                {
+                  "bot_id": "x-post-watcher",
+                  "outreach": true,
+                  "allow_dot_exchange": false,
+                  "resources": ["shared-profile", "watcher-state"],
+                  "capabilities": ["x-fetch", "native-reply"],
+                  "peer_bots": ["digest-advisor"]
+                }
+              ]
+            }
+            """;
+
+        public string ReqKey(string bot, string eventKey) => Hashing.Sha256(bot + "|" + eventKey);
+
+        public string EventId(string bot, string eventKey) => Outreach.ComputeEventId(Remote, "main", bot, eventKey);
+
+        public Task<JsonObject> ScanAsync(Func<string, Task<AgentRun>> launch) => RunAsync(Flags, launch);
+
+        public void WriteRequest(string bot, string trigger, string eventKey, string text, string? replyTo = null) =>
+            WriteRequestTo(ReqKey(bot, eventKey), bot, trigger, eventKey, text, replyTo);
+
+        public void WriteRequestTo(string dirName, string bot, string trigger, string eventKey, string text, string? replyTo = null)
+        {
+            var req = new JsonObject
+            {
+                ["bot"] = bot,
+                ["trigger"] = trigger,
+                ["event"] = eventKey,
+                ["text"] = text
+            };
+            if (replyTo is not null) req["reply_to"] = replyTo;
+            WriteTextAtomic(Path.Combine(ExchangeDir, dirName, "request.json"), req.ToJsonString());
+        }
+
+        public void WriteStarted(string dirName, string startedFile, string opId, string capability)
+        {
+            var path = Path.Combine(ExchangeDir, dirName, startedFile);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var json = new JsonObject
+            {
+                ["operation_id"] = opId,
+                ["capability_id"] = capability,
+                ["started_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+            }.ToJsonString();
+            var bytes = Utf8NoBom.GetBytes(json);
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        public void WriteResult(string dirName, string resultFile, JsonObject receipt) =>
+            WriteTextAtomic(Path.Combine(ExchangeDir, dirName, resultFile), receipt.ToJsonString());
+
+        public JsonObject ReadResponse(string dirName) =>
+            JsonHelp.ParseObject(File.ReadAllText(Path.Combine(ExchangeDir, dirName, "response.json")));
+
+        public async Task<string> ShowAsync(string relative) =>
+            await GitProcess.RequiredAsync(Remote, "show", "main:" + relative);
+
+        public void InstallFailOnceHook()
+        {
+            var path = Path.Combine(Remote, "hooks", "pre-receive");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            const string script = "#!/bin/sh\nif [ -f \"$GIT_DIR/fail-once\" ]; then\n  rm -f \"$GIT_DIR/fail-once\"\n  echo injected publication failure >&2\n  exit 1\nfi\nexit 0\n";
+            File.WriteAllText(path, script, Utf8NoBom);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                if (!Directory.Exists(Root)) return;
+                foreach (var file in Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories))
+                    File.SetAttributes(file, FileAttributes.Normal);
+                Directory.Delete(Root, true);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("temp cleanup failed: " + ex.Message);
+            }
+            await Task.CompletedTask;
+        }
+
+        private static async Task WriteSeedAsync(string root, string relative, string content)
+        {
+            var path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, content, Utf8NoBom);
+        }
+    }
+}

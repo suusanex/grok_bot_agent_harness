@@ -1,0 +1,391 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace BotRuntime;
+
+sealed record AgentRun(int ExitCode, string Stdout, string Stderr, bool TimedOut);
+
+// 採用CLIへ固定スナップショットを渡し、生出力を残してから共通Runtimeへ判断を提出する。
+static class AgentAdapter
+{
+    private static readonly UTF8Encoding Utf8 = new(false);
+    public static readonly TimeSpan LaunchTimeout = TimeSpan.FromMinutes(6);
+
+    public static async Task<JsonObject> JudgeAsync(RuntimeHost host, string dataRoot, string? intakeId, AcceptRequest? accept, string policyFile, Func<string, Task<AgentRun>> launch)
+    {
+        if (intakeId is null)
+        {
+            if (accept is null) throw new RuntimeFailure("usage", "Judge needs an intake or a new accept request.");
+            var opened = await host.AcceptAsync(accept);
+            if (opened["code"]?.GetValue<string>() != "decision_required") return opened;
+            intakeId = opened["intake_id"]!.GetValue<string>();
+        }
+        else
+        {
+            RequireIntake(intakeId);
+            var current = await host.ResumeAsync(intakeId);
+            if (current["code"]?.GetValue<string>() != "decision_required") return current;
+        }
+
+        await host.BindPolicySnapshotAsync(intakeId, policyFile);
+        var bound = await host.ResumeAsync(intakeId);
+        var work = await WriteSnapshotAsync(host.Catalog, dataRoot, intakeId, bound);
+        var run = await launch(work);
+        var decisionPath = Path.Combine(work, "decision.json");
+        var decisionJson = File.Exists(decisionPath) ? await File.ReadAllTextAsync(decisionPath, Utf8) : "";
+        if (run.TimedOut)
+        {
+            await host.SubmitAgentDecisionAsync(intakeId, decisionJson, run.Stdout, run.Stderr, -1);
+            return Blocked(intakeId, bound, "agent_timeout");
+        }
+        return await host.SubmitAgentDecisionAsync(intakeId, decisionJson, run.Stdout, run.Stderr, run.ExitCode);
+    }
+
+    public static Task<AgentRun> LaunchGrokAsync(string workDirectory) =>
+        LaunchGrokAsync(workDirectory, false);
+
+    private static ProcessStartInfo OpenClawStart(string workDirectory)
+    {
+        var start = new ProcessStartInfo(OperatingSystem.IsWindows() ? "pwsh" : "openclaw")
+        {
+            WorkingDirectory = workDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Utf8,
+            StandardErrorEncoding = Utf8
+        };
+        if (OperatingSystem.IsWindows())
+        {
+            var shim = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                .Select(dir => Path.Combine(dir.Trim('"'), "openclaw.ps1")).FirstOrDefault(File.Exists)
+                ?? throw new RuntimeFailure("agent_exit", "openclaw.ps1 missing from PATH");
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", shim })
+                start.ArgumentList.Add(arg);
+        }
+        return start;
+    }
+
+    public static async Task<string> RecoverGatewayDecisionAsync(string round)
+    {
+        var sessionPath = Path.Combine(round, "gateway-session.txt");
+        if (!File.Exists(sessionPath))
+            throw new RuntimeFailure("gateway_history", "No Gateway session recorded in " + round);
+        var key = File.ReadAllText(sessionPath).Trim();
+        var start = OpenClawStart(round);
+        var parameters = new JsonObject { ["sessionKey"] = key, ["limit"] = 2 }.ToJsonString();
+        foreach (var arg in new[] { "gateway", "call", "chat.history", "--params", parameters, "--json" })
+            start.ArgumentList.Add(arg);
+        var run = await CaptureAsync(start, TimeSpan.FromSeconds(30));
+        if (run.ExitCode != 0 || run.TimedOut)
+            throw new RuntimeFailure("gateway_history", run.Stderr);
+        var history = JsonHelp.ParseObject(run.Stdout);
+        if (history["sessionKey"]?.ToString() is string returnedKey && returnedKey != key)
+            throw new RuntimeFailure("gateway_history", "Gateway returned a different session");
+        if (history["messages"] is not JsonArray { Count: > 0 } messages || messages[^1] is not JsonObject last ||
+            last["role"]?.ToString() != "assistant" || last["stopReason"]?.ToString() is not ("stop" or "end_turn") ||
+            last["content"] is not JsonArray content)
+            throw new RuntimeFailure("gateway_history", "No completed assistant response yet for " + key);
+        var text = string.Concat(content.OfType<JsonObject>().Where(c => c["type"]?.ToString() == "text").Select(c => c["text"]?.ToString()));
+        _ = JsonHelp.RequiredString(JsonHelp.ParseObject(text), "outcome");
+        File.WriteAllText(Path.Combine(round, "gateway-recovered.json"), run.Stdout);
+        return text;
+    }
+
+    public static async Task<AgentRun> LaunchOpenClawAsync(string workDirectory, string promptPath, string[] paths, string? model, int? timeoutSeconds)
+    {
+        var start = OpenClawStart(workDirectory);
+        var round = Path.GetDirectoryName(promptPath)!;
+        var workspace = Path.Combine(workDirectory, "workspace");
+        var snapshot = new StringBuilder();
+        var readSet = Path.Combine(round, "gateway-read-hashes.json");
+        var included = new JsonObject();
+        foreach (var path in paths)
+        {
+            var file = new FileInfo(Path.Combine(workspace, path));
+            snapshot.AppendLine($"--- {path} ({file.Length} bytes) ---");
+            if (file.Length <= 64 * 1024 && snapshot.Length < 256 * 1024 && !path.StartsWith("intake/", StringComparison.Ordinal))
+            {
+                var text = File.ReadAllText(file.FullName);
+                snapshot.AppendLine(text);
+                included[path] = Hashing.Sha256(text.Replace("\r\n", "\n"));
+            }
+            else
+                snapshot.AppendLine("本文は必要な範囲を git_read で取得する。");
+        }
+        File.WriteAllText(readSet, included.ToJsonString());
+        var message = $"業務ファイルの基準は {workDirectory} 。判断の出力先はこのGateway応答。decision.json の内容を単一のJSONオブジェクトとして本文に返す。ファイル作成はホストが行う。\n"
+            + File.ReadAllText(promptPath) + "\n以下はGit資料。一覧のパスをそのまま指定する。例：{\"git_read\":{\"path\":\"" + paths[0] + "\",\"offset\":0}}。offsetはUTF-16位置。\n" + snapshot;
+        const int maxMessageBytes = 4 * 1024 * 1024;
+        var agent = Environment.GetEnvironmentVariable("BOT_OPENCLAW_AGENT") ?? "daily-chat";
+        var key = $"agent:{agent}:outreach-{Guid.NewGuid():N}";
+        File.WriteAllText(Path.Combine(round, "gateway-session.txt"), key);
+        var gatewayPrompt = Path.Combine(round, "gateway-prompt.md");
+        foreach (var arg in new[] { "agent", "--agent", agent, "--session-key", key, "--json" })
+            start.ArgumentList.Add(arg);
+        if (model is not null)
+        {
+            start.ArgumentList.Add("--model");
+            start.ArgumentList.Add(model);
+        }
+        if (timeoutSeconds.HasValue)
+        {
+            start.ArgumentList.Add("--timeout");
+            start.ArgumentList.Add(timeoutSeconds.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        var timer = Stopwatch.StartNew();
+        var requested = new HashSet<(string Path, int Offset)>();
+        start.ArgumentList.Add("--message-file");
+        start.ArgumentList.Add(gatewayPrompt);
+        while (true)
+        {
+            var bytes = Utf8.GetByteCount(message);
+            if (bytes > maxMessageBytes)
+                return new AgentRun(-1, "", $"Gateway message requires {bytes} UTF-8 bytes (maximum {maxMessageBytes}).", false);
+            var messagePath = requested.Count == 0 ? gatewayPrompt : Path.Combine(round, $"gateway-read-{requested.Count}.md");
+            start.ArgumentList[^1] = messagePath;
+            File.WriteAllText(messagePath, message, Utf8);
+            var remaining = timeoutSeconds.HasValue ? TimeSpan.FromSeconds(timeoutSeconds.Value) - timer.Elapsed : Timeout.InfiniteTimeSpan;
+            if (timeoutSeconds.HasValue && remaining <= TimeSpan.Zero)
+                return new AgentRun(-1, "", "Gateway judgment budget expired; inspect " + key, true);
+            var run = await CaptureAsync(start, remaining);
+            if (run.ExitCode != 0 || run.TimedOut) return run;
+            var envelope = JsonHelp.ParseObject(run.Stdout);
+            if (envelope["status"]?.ToString() != "ok" || envelope["result"]?["meta"]?["aborted"]?.GetValue<bool>() == true ||
+                envelope["result"]?["payloads"] is not JsonArray { Count: 1 } payloads ||
+                payloads[0]?["text"]?.GetValue<string>() is not string body)
+                return run;
+            JsonObject? read;
+            try { read = (JsonNode.Parse(body) as JsonObject)?["git_read"] as JsonObject; }
+            catch (System.Text.Json.JsonException) { return run; }
+            if (read == null) return run;
+            var path = JsonHelp.RequiredString(read, "path");
+            if (requested.Count >= 256)
+                return new AgentRun(-1, run.Stdout, "Gateway judgment exceeded its 256 Git material reads", false);
+            if (!paths.Contains(path, StringComparer.Ordinal))
+                return new AgentRun(-1, run.Stdout, "Git material is outside the judgment's reference list: " + path, false);
+            if (read["offset"] is not JsonValue value ||
+                !value.TryGetValue<int>(out var offset) || offset < 0 || !requested.Add((path, offset)))
+                return new AgentRun(-1, run.Stdout, "Invalid or repeated Git material request", false);
+            _ = PathSafety.Combine(workspace, path);
+            var blob = await GitProcess.RunAsync(workspace, "cat-file", "blob", "HEAD:" + path);
+            if (blob.Code != 0)
+            {
+                message = $"Git資料 {path} はこの版に存在しないか本文を取得できない。既知の情報・他の資料から判断する。";
+                continue;
+            }
+            var content = blob.Stdout;
+            if (offset > content.Length)
+                return new AgentRun(-1, run.Stdout, "Git material offset exceeds length", false);
+            int end = offset + Math.Min(32768, content.Length - offset);
+            if (end < content.Length && char.IsHighSurrogate(content[end - 1])) end--;
+            included[path] = Hashing.Sha256(content.Replace("\r\n", "\n"));
+            File.WriteAllText(readSet, included.ToJsonString());
+            message = $"Git資料 {path} offset={offset} next={end} length={content.Length}\n" + content[offset..end];
+        }
+    }
+
+    public static async Task<AgentRun> LaunchGrokAsync(string workDirectory, bool publicWeb, string? promptFile = null, int? maxTurns = null)
+    {
+        var promptPath = promptFile ?? Path.Combine(workDirectory, "prompt.md");
+        var runtimeId = "bot-runtime-agent-" + Guid.NewGuid().ToString("N");
+        var leaderSocket = Path.Combine(Path.GetTempPath(), runtimeId + ".sock");
+        var debugFile = Path.Combine(Path.GetTempPath(), runtimeId + ".log");
+        var start = GrokStartInfo(workDirectory, publicWeb, promptPath, leaderSocket, debugFile, maxTurns);
+        var run = await CaptureAsync(start, LaunchTimeout);
+        TryDelete(leaderSocket);
+        TryDelete(debugFile);
+        if (run.ExitCode == 0 && !run.Stdout.Contains("grok-4.7", StringComparison.Ordinal))
+            return run with { ExitCode = -2, Stderr = run.Stderr + Environment.NewLine + "stdout did not record model grok-4.7" };
+        return run;
+    }
+
+    internal static ProcessStartInfo GrokStartInfo(string workDirectory, bool publicWeb, string promptPath,
+        string leaderSocket, string debugFile, int? maxTurns = null)
+    {
+        var start = new ProcessStartInfo("grok")
+        {
+            WorkingDirectory = workDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Utf8,
+            StandardErrorEncoding = Utf8
+        };
+        string[] arguments =
+        [
+            "--cwd", workDirectory,
+            "--prompt-file", promptPath,
+            "--verbatim",
+            "-m", "grok-4.7",
+            "--reasoning-effort", "medium",
+            "--tools", publicWeb ? "write,read_file,web_search,web_fetch" : "write,read_file",
+            "--disallowed-tools", "run_terminal_cmd,run_terminal_command,task,spawn_subagent,CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources,image_gen,image_edit,GenerateImage,GenerateVideo" + (publicWeb ? "" : ",web_search,web_fetch"),
+            "--no-subagents",
+            "--no-plan",
+            "--permission-mode", "bypassPermissions",
+            "--output-format", "streaming-json",
+            "--session-id", Guid.NewGuid().ToString("D"),
+            "--leader-socket", leaderSocket,
+            "--no-alt-screen",
+            "--debug-file", debugFile
+        ];
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        if (maxTurns is int turns)
+        {
+            start.ArgumentList.Add("--max-turns");
+            start.ArgumentList.Add(turns.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        start.Environment["GROK_MEMORY"] = "0";
+        return start;
+    }
+
+    private static async Task<string> WriteSnapshotAsync(BotCatalog catalog, string dataRoot, string intakeId, JsonObject bound)
+    {
+        var requestId = Str(bound, "decision_request_id");
+        var work = Path.Combine(dataRoot, "agent-work", requestId);
+        Directory.CreateDirectory(work);
+        var requestDir = Path.Combine(dataRoot, "requests", requestId);
+        var intake = IntakeState.FromJson(JsonHelp.ParseObject(await File.ReadAllTextAsync(Path.Combine(dataRoot, "intakes", intakeId + ".json"), Utf8)));
+        var bot = catalog.GetBot(intake.BotId);
+        foreach (var resource in catalog.Readable(bot))
+            await CopyIfExistsAsync(Path.Combine(requestDir, resource.ResourceId + ".txt"), Path.Combine(work, resource.ResourceId + ".md"));
+        var frozenRole = await File.ReadAllTextAsync(Path.Combine(requestDir, "policy.snapshot.txt"), Utf8);
+        if (!string.Equals(Hashing.Sha256(frozenRole), intake.PolicySnapshotHash, StringComparison.Ordinal))
+            throw new RuntimeFailure("premise_changed", "Frozen policy snapshot does not match the decision request.");
+        await File.WriteAllTextAsync(Path.Combine(work, "role.md"), frozenRole, Utf8);
+        await File.WriteAllTextAsync(Path.Combine(work, "intake.txt"), intake.Text, Utf8);
+        var evidence = new StringBuilder();
+        foreach (var reference in intake.EvidenceRefs.Where(item => item.StartsWith("result-", StringComparison.Ordinal)))
+        {
+            var operationId = reference["result-".Length..];
+            var operation = intake.Operations.FirstOrDefault(item => item.OperationId == operationId);
+            if (operation?.ResultBody is null) continue;
+            evidence.Append("operation: ").AppendLine(operationId);
+            evidence.Append("status: ").AppendLine(operation.ResultStatus);
+            evidence.AppendLine(operation.ResultBody);
+        }
+        await File.WriteAllTextAsync(Path.Combine(work, "results.md"), evidence.ToString(), Utf8);
+        var request = new JsonObject
+        {
+            ["decision_request_id"] = requestId,
+            ["context_revision"] = Str(bound, "context_revision"),
+            ["policy_snapshot_hash"] = intake.PolicySnapshotHash
+        };
+        await File.WriteAllTextAsync(Path.Combine(work, "request.json"), JsonHelp.Write(request), Utf8);
+        await File.WriteAllTextAsync(Path.Combine(work, "prompt.md"), DecisionPrompt(catalog, bot), Utf8);
+        return work;
+    }
+
+    public static string DecisionPrompt(BotCatalog catalog, BotDefinition bot)
+    {
+        var resources = catalog.Readable(bot);
+        var memoryFiles = string.Join(" と ", resources.Select(r => r.ResourceId + ".md"));
+        var resourceIds = string.Join(" か ", resources.Select(r => r.ResourceId));
+        var capabilityIds = string.Join("、", bot.Capabilities);
+        var readCapability = bot.Capabilities.FirstOrDefault(c => BotCatalog.AllowsRegisteredFetch(bot, c));
+        var fetchGuidance = readCapability is null
+            ? "許可能力にある操作だけを使い、不要な取得委譲はしない。"
+            : $"固有の取得が必要なら operations へ {readCapability} を入れる。";
+        var argumentRules = bot.Capabilities.Select(cap => cap switch
+        {
+            "notion-fetch" => "notion-fetch には target が要る。",
+            "x-fetch" => "x-fetch には kind（search / bookmarks / likes）が要り、search には query、bookmarks・likes には range が要る。",
+            "notion-question" => "notion-question には target と question を明示する。",
+            "hatena-save" => "hatena-save には url が要る。",
+            "native-reply" => "native-reply には body が要る。",
+            _ => ""
+        }).Where(line => line.Length > 0);
+        var minimalExample = readCapability switch
+        {
+            "x-fetch" => """{"decision_request_id":"dr_0000000000000000","context_revision":"request.jsonの値","reason":"理由","facts":[],"memory_updates":[],"operations":[{"local_key":"fetch","capability_id":"x-fetch","arguments":{"kind":"bookmarks","range":"直近20件"}}],"continuation":"judge"}""",
+            "notion-fetch" => """{"decision_request_id":"dr_0000000000000000","context_revision":"request.jsonの値","reason":"理由","facts":[],"memory_updates":[],"operations":[{"local_key":"fetch","capability_id":"notion-fetch","arguments":{"target":"確認対象の項目"}}],"continuation":"judge"}""",
+            _ => """{"decision_request_id":"dr_0000000000000000","context_revision":"request.jsonの値","reason":"理由","facts":[],"memory_updates":[],"operations":[{"local_key":"reply","capability_id":"native-reply","arguments":{"body":"案内本文"}}],"continuation":"complete"}"""
+        };
+        return $"""
+            このディレクトリの中だけを読み、decision.json をこのディレクトリへ書いて終了する。Webの検索や取得はしない。{fetchGuidance}実行はRuntimeが行う。
+
+            role.md が役割、{memoryFiles} が記憶、intake.txt が依頼、results.md が既存の結果、request.json が今回の判断要求である。
+
+            decision.json は次のキーをすべて持つJSONオブジェクト一つにする。説明やコードフェンスは付けない。省略したキーはRuntimeが補わない。
+            decision_request_id と context_revision は request.json の値をそのまま使う。reason は空にしない。
+            facts、memory_updates、operations は、要素が無くても空配列にする。
+            memory_updates の各要素は resource_id、before、after、sources を持つ。before は記憶ファイルにある行と完全一致させる。resource_id は {resourceIds} にする。sources には intake を入れる。既存の結果を根拠にするときは、results.md の operation に result- を付けた値も入れる。
+            operations の各要素は local_key、capability_id、arguments を持つ。arguments は、引数が無くても空オブジェクトにする。capability_id は {capabilityIds} のいずれかにする。{string.Join("", argumentRules)}
+            continuation は complete か judge にする。後で判断を続けるなら、返信を置かず先に操作を置き、continuation を judge にする。
+
+            最小例:
+            {minimalExample}
+
+            操作が無いときは "operations": [] にする。記憶を変えないときは "memory_updates": [] にする。
+            保存してよいかは role.md と intake.txt の個別指示に従う。依頼の個別指示を優先する。
+            """;
+    }
+
+    private static async Task CopyIfExistsAsync(string source, string destination)
+    {
+        if (!File.Exists(source)) return;
+        await File.WriteAllTextAsync(destination, await File.ReadAllTextAsync(source, Utf8), Utf8);
+    }
+
+    private static async Task<AgentRun> CaptureAsync(ProcessStartInfo start, TimeSpan deadline)
+    {
+        using var process = Process.Start(start) ?? throw new RuntimeFailure("agent_exit", "agent process did not start.");
+        var stdout = new StringBuilder();
+        var stderr = new StringBuilder();
+        using var reading = new CancellationTokenSource();
+        async Task Capture(StreamReader reader, StringBuilder buffer)
+        {
+            var chars = new char[4096];
+            try
+            {
+                int count;
+                while ((count = await reader.ReadAsync(chars.AsMemory(), reading.Token)) > 0)
+                    lock (buffer) buffer.Append(chars, 0, count);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
+        }
+        var output = Task.WhenAll(Capture(process.StandardOutput, stdout), Capture(process.StandardError, stderr));
+        var timedOut = false;
+        using var timeout = new CancellationTokenSource(deadline);
+        try { await process.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException)
+        {
+            timedOut = true;
+            try { process.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        }
+        try { await output.WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (TimeoutException)
+        {
+            timedOut = true;
+            reading.Cancel();
+        }
+        string capturedOut, capturedError;
+        lock (stdout) capturedOut = stdout.ToString();
+        lock (stderr) capturedError = stderr.ToString();
+        return new AgentRun(process.HasExited ? process.ExitCode : -1, capturedOut, capturedError, timedOut);
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { }
+    }
+
+    private static void RequireIntake(string intakeId)
+    {
+        if (intakeId.Length != 19 || !intakeId.StartsWith("in_", StringComparison.Ordinal))
+            throw new RuntimeFailure("invalid_id", "Unsupported id.");
+    }
+
+    private static JsonObject Blocked(string intakeId, JsonObject bound, string code) => new()
+    {
+        ["kind"] = "blocked",
+        ["intake_id"] = intakeId,
+        ["code"] = code,
+        ["decision_request_id"] = bound["decision_request_id"]?.GetValue<string>(),
+        ["resume"] = "stop"
+    };
+
+    private static string Str(JsonObject json, string name) => json[name]?.GetValue<string>() ?? "";
+}

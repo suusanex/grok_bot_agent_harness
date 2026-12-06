@@ -1,0 +1,26 @@
+{
+  "apply_title": "サンプルDotのタスク・ダイジェスト設定を更新する依頼",
+  "apply_notes": [
+    "- 通常指示と定期指示を、それぞれ該当する設定欄へ反映してください。",
+    "- テスト用の架空パラメータ例です。運用環境に合わせてパラメータ JSON を用意して Render-DotApply.ps1 を実行してください。"
+  ],
+  "host_name": "workstation-01",
+  "exchange_root": "C:\\BotData\\dot-exchange",
+  "bots": [
+    {
+      "bot_id": "sample-task-advisor",
+      "chat_heading": "サンプルタスク担当の通常指示",
+      "routine_heading": "サンプルタスク担当の定期指示",
+      "chat_intro": "サンプルタスク担当Dotの通常指示。本人からの相談・進捗訂正を原文で受付する。",
+      "routine_intro": "サンプルタスク担当Dotの定期判断。最新の進捗を踏まえて案内の要否を判断する。",
+      "quiet_label": "案内",
+      "include_reply_to": false,
+      "execute_header_note": "",
+      "capability_bullets": [
+        "・notion-fetch は判断担当自身の接続で読めない場合に、対象ページ（https://www.notion.so/example-workspace/00000000000000000000000000000000）の指定範囲を読み取る。",
+        "・notion-question は同ページの指定質問先へ本人向けの確認質問を登録する。"
+      ],
+      "chat_suppress_zero_notice": false
+    }
+  ]
+}

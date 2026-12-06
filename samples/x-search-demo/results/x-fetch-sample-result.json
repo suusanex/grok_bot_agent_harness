@@ -1,0 +1,18 @@
+{
+  "operation_id": "__OPERATION_ID__",
+  "capability_id": "x-fetch",
+  "status": "succeeded",
+  "source": "sample-x-search-stub",
+  "query": ".NET File-based apps min_faves:10 lang:ja",
+  "retrieved_at_utc": "2026-12-07T00:01:00Z",
+  "posts": [
+    {
+      "id": "1900000000000000001",
+      "author": "@example_dev",
+      "url": "https://x.com/example_dev/status/1900000000000000001",
+      "posted_at_utc": "2026-12-06T14:20:00Z",
+      "text": "csproj なしで dotnet run --file app.cs できる File-based apps と #:include でスクリプトツールがかなりすっきりした。"
+    }
+  ],
+  "body": "source: x.search_posts_all\nquery: .NET File-based apps min_faves:10 lang:ja\npost_url: https://x.com/example_dev/status/1900000000000000001\nauthor: @example_dev\nsummary: csproj なしで #:include を活用する File-based apps の実践紹介"
+}

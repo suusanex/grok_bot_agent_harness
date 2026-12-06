@@ -1,0 +1,30 @@
+{
+  "resources": [
+    {
+      "resource_id": "shared-profile",
+      "path": "shared/profile.md",
+      "writers": ["sample-x-advisor"],
+      "merge_chat_updates": true
+    },
+    {
+      "resource_id": "sample-x-state",
+      "path": "bots/sample-x-advisor/state.md",
+      "writers": ["sample-x-advisor"]
+    }
+  ],
+  "bots": [
+    {
+      "bot_id": "sample-x-advisor",
+      "outreach": true,
+      "allow_dot_exchange": false,
+      "resources": ["shared-profile", "sample-x-state"],
+      "capabilities": ["x-fetch", "native-reply"],
+      "capability_descriptions": {
+        "x-fetch": "起動元Grok BotのX接続による読取専用操作。本サンプルでは公開投稿検索（kind=\"search\" + query）または本人アーカイブ読取の往復手順を示す。"
+      },
+      "peer_bots": [],
+      "reference_files": [],
+      "reference_directories": []
+    }
+  ]
+}
