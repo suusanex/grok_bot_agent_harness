@@ -1,39 +1,81 @@
-# grok_bot_agent_harness
+English | [日本語](README.ja.md)
 
-Grok Bot や Business 版 Dot のチャット・定期実行・外部ツール連携（X 検索、Notion 連携、はてな保存、本人通知など）を生かしつつ、調査・思考・記憶管理・Git 公開の共通制御を外部のコーディングエージェント CLI または OpenClaw Gateway へ分離する共通ハーネスです。
+# Grok Bot Agent Harness
 
-Bot 固有の定義・ロール・記憶・運用履歴は利用側のプライベートリポジトリ等に残し、このリポジトリは公開・再利用可能な共通 Runtime（C# File-based apps）、汎用テンプレート、ツール契約、設計ガイド、単独実行可能なサンプルを提供します。
+**An open-source harness for extending Grok Bot with external AI agents, persistent memory, and native tool integration.**
 
-## 特徴
+Originally developed for real-world personal AI automation, this project separates reusable agent infrastructure from private user data.
 
-- **Git バックエンドによる状態・記憶の保全**: 受付原文・判断出力・記憶ファイル差分・操作結果・配信記録を Git コミットとして追跡し、競合検出（`premise_changed`）と冪等な再公開（`publish` / `recover-publication`）を行います。
-- **バックエンド主体の調査・判断**: 判断担当 LLM が自身の標準ツール・Git 資料・公開情報で調査を完結でき、起動元 Bot には固有認証が必要な読取・外部書込み・本人返信（`notion-fetch` / `x-fetch` / `notion-question` / `hatena-save` / `native-reply`）だけを安全に委譲します。
-- **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 5 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
-- **2 つの起動経路**:
-  - **Outreach 経路 (`start` / `result` / `publish`)**: Grok CLI または OpenClaw Gateway を使った共通フロー。
-  - **Dot ファイル交換経路 (`dot-exchange` + `Render-DotApply.ps1`)**: Business 版 Dot から接続 PC の独立ホストへ `request.json` / `response.json` 経由で連携する常駐ホストと、設定プロンプト生成テンプレート。
+- Native Grok Bot capabilities, including X search
+- External reasoning through Grok Build and OpenClaw
+- Git-backed persistent memory and state management
+- Configurable tools and agent roles
+- Standalone demos and built-in self-tests
 
-## クイックスタート（公開リポジトリ単体での確認）
+MIT License · C# · .NET · PowerShell
 
-前提: `.NET 10 SDK` 以降（複数ファイル `#:include` を含む実行には `.NET 11 SDK` 以降を推奨）、`git`、`pwsh`（PowerShell 7.4 以降）。
+---
 
-### 1. サンプル Bot による X 検索往復デモ
+## Architecture Overview
 
-架空の X 紹介 Bot（`sample-x-advisor`）を使い、`x-fetch` (`kind="search"`) の要求生成 → スタブ結果の返却 → Round 2 判断 → `native-reply` 通知と記憶更新の Git 公開までを一時ディレクトリ上で一巡します（本番環境・API キー・実 Grok Bot は不要）。
+While leveraging Grok Bot or Business Dot for chat, scheduled runs, and authenticated native tools (X search, Notion integration, Hatena Bookmark saving, user notifications), this harness offloads investigation, reasoning, memory management, and Git publication to external coding agent CLIs or OpenClaw Gateway.
+
+```mermaid
+flowchart TB
+  subgraph Caller["Caller Environment"]
+    Bot["Caller Bot (Grok Bot / Business Dot)"]
+    Native["Native Capabilities (x-fetch, notion-fetch, notion-question, hatena-save, native-reply)"]
+    Bot <--> Native
+  end
+
+  subgraph Harness["Public Harness (This Repository)"]
+    Runtime["Shared Runtime (Run-BotRuntime.cs)"]
+  end
+
+  subgraph External["External Reasoning & Storage"]
+    Agent["External Agent (Grok CLI / Grok Build / OpenClaw Gateway)"]
+    Repo["Private Consumer Repo (catalog.json, role.md, state.md, history.md)"]
+  end
+
+  Bot -->|"1. Event or Result (Outreach / dot-exchange)"| Runtime
+  Runtime -->|"2. Isolated Snapshot"| Agent
+  Agent -->|"3. decision.json & Memory Diffs"| Runtime
+  Runtime -->|"4. Capability Call"| Bot
+  Runtime <-->|"5. Config & Git Commits"| Repo
+```
+
+Bot-specific definitions, roles, memory, and operational history stay in your private consumer repository. This public repository provides the reusable shared runtime (C# file-based apps), generic templates, tool contracts, design guides, and standalone demos.
+
+## Key Features
+
+- **Git-backed state and memory persistence**: Tracks raw intake payloads, agent decisions, memory file diffs, operation results, and delivery records as Git commits, with conflict detection (`premise_changed`) and idempotent re-publication (`publish` / `recover-publication`).
+- **Agent-led investigation and reasoning**: The backend LLM handles research and evaluation using its own tools, Git history, and public sources—delegating only caller-authenticated reads, external writes, and user replies (`notion-fetch`, `x-fetch`, `notion-question`, `hatena-save`, `native-reply`) back to the caller bot.
+- **Separation via external catalog (`bots/catalog.json`)**: Declare per-bot subsets of the 5 built-in capabilities, memory resources, reference files, and capability description overrides without modifying the shared runtime.
+- **Two integration paths**:
+  - **Outreach path (`start` / `result` / `publish`)**: Standard CLI flow via Grok CLI / Grok Build or OpenClaw Gateway.
+  - **Dot file-exchange path (`dot-exchange` + `Render-DotApply.ps1`)**: A resident host for Business Dot communicating over shared `request.json` / `result-<opId>.json` files, paired with a setup prompt renderer.
+
+## Quick Start (Standalone Verification)
+
+Prerequisites: `.NET 10 SDK` or later (`.NET 11 SDK` or later recommended for multi-file `#:include` execution), `git`, and `pwsh` (PowerShell 7.4+).
+
+### 1. Sample Bot X Search Round-Trip Demo
+
+Runs a full cycle in a temporary directory using a fictional X advisor bot (`sample-x-advisor`): generating an `x-fetch` (`kind="search"`) request, returning a stub result, running Round 2 reasoning, and committing `native-reply` notification and memory updates to Git—no production environment, API keys, or live Grok Bot required.
 
 ```powershell
 dotnet run --file samples/Run-SampleXSearchDemo.cs
 ```
 
-### 2. Dot 設定プロンプトの生成デモ
+### 2. Dot Setup Prompt Generation Demo
 
-共通テンプレート [templates/dot-apply-in-chat.md](templates/dot-apply-in-chat.md) とパラメータ JSON を結合し、Business 版 Dot 向けの 4 指示文を生成します。
+Combines the shared template [templates/dot-apply-in-chat.md](templates/dot-apply-in-chat.md) with parameter JSON to generate the 4 setup instructions for Business Dot.
 
 ```powershell
 pwsh -File scripts/Render-DotApply.ps1 -ParametersPath samples/dot-exchange-demo/sample-dot-params.json
 ```
 
-### 3. 組み込み自己試験
+### 3. Built-in Self-Tests
 
 ```powershell
 dotnet run --file scripts/Run-BotRuntime.cs -- --self-test
@@ -41,34 +83,44 @@ dotnet run --file scripts/Run-BotRuntime.cs -- --outreach-self-test
 dotnet run --file scripts/Run-BotRuntime.cs -- --dot-exchange-self-test
 ```
 
-## 利用側リポジトリへの組み込み（Git submodule）
+## Integrating into a Private Consumer Repo (Git Submodule)
 
-個人の Bot 運用リポジトリから本リポジトリを `harness` として参照する構成例です。
+Example layout referencing this repository as `harness` from a personal bot operations repository:
 
 ```powershell
 git submodule add https://github.com/suusanex/grok_bot_agent_harness.git harness
 ```
 
-利用側リポジトリでは次を用意します。
+In your consumer repository, prepare:
 
-1. `bots/catalog.json` — 利用する Bot の `resources`・`bots`・組み込み能力の部分集合を定義（[docs/runtime.md](docs/runtime.md)）。
-2. `bots/<bot-id>/role.md` および記憶ファイル（[templates/role.md](templates/role.md)、[templates/state.md](templates/state.md) を雛形に作成）。
-3. 実行時は `--catalog bots/catalog.json` を渡すか、`bots/catalog.json` を持つリポジトリルートを作業ディレクトリとして `harness/scripts/Run-BotRuntime.cs` を実行します。
-4. `dot-exchange` を常駐させる場合はホスト上で事前ビルドし、`bots/dot-exchange-params.json` から `harness/scripts/Render-DotApply.ps1` で Dot 側指示を生成します。
+1. `bots/catalog.json` — Define `resources`, `bots`, and allowed capability subsets ([docs/runtime.md](docs/runtime.md)).
+2. `bots/<bot-id>/role.md` and memory files (using [templates/role.md](templates/role.md) and [templates/state.md](templates/state.md) as starting templates).
+3. Run `harness/scripts/Run-BotRuntime.cs` with `--catalog bots/catalog.json`, or from the repository root containing `bots/catalog.json`.
+4. To run `dot-exchange` as a resident host, pre-publish the runtime and generate Dot setup instructions from `bots/dot-exchange-params.json`:
 
 ```powershell
 dotnet publish harness/scripts/Run-BotRuntime.cs -p:PublishAot=false --no-self-contained -o scripts/bin/dot-runtime
 pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange-params.json
 ```
 
-## ディレクトリ構成
+## Directory Structure
 
-| パス | 内容 |
+| Path | Description |
 | --- | --- |
-| `scripts/Run-BotRuntime.cs` | 共通 Runtime のエントリポイント（File-based app） |
-| `scripts/bot-runtime/` | Runtime 本体（`Definitions`, `Outreach`, `DotExchange`, `Publisher`, `Host`, `AgentAdapter`, `MemoryDiff`, `SelfTest` 等） |
-| `scripts/Invoke-DotRuntime.ps1` | 事前ビルド済み Runtime DLL を起動するホスト用ラッパー |
-| `scripts/Render-DotApply.ps1` | `templates/dot-apply-in-chat.md` とパラメータ JSON から Dot 設定指示を生成 |
-| `templates/` | Outreach / Dot 交換の正本手順・Bot ロール/状態テンプレート |
-| `docs/` | Runtime 契約・ツール境界・Bot 設計ガイド・検証方針 |
-| `samples/` | 単独実行可能な X 検索往復デモおよび Dot パラメータサンプル |
+| `scripts/Run-BotRuntime.cs` | Entry point for the shared runtime (C# file-based app) |
+| `scripts/bot-runtime/` | Core runtime modules (`Definitions`, `Outreach`, `DotExchange`, `Publisher`, `Host`, `AgentAdapter`, `MemoryDiff`, `SelfTest`, etc.) |
+| `scripts/Invoke-DotRuntime.ps1` | Host wrapper script for launching the pre-published runtime DLL |
+| `scripts/Render-DotApply.ps1` | Generates Dot setup instructions from `templates/dot-apply-in-chat.md` and parameter JSON |
+| `templates/` | Canonical Outreach / Dot exchange operation instructions and bot role/state templates |
+| `docs/` | Runtime specifications, tool contracts, bot design guide, and verification policy |
+| `samples/` | Standalone X search round-trip demo and Dot parameter samples |
+
+## Documentation & License
+
+*(Detailed design docs in `docs/` are currently written in Japanese.)*
+
+- [Shared Runtime Specification](docs/runtime.md)
+- [Tool Boundaries & Responsibilities](docs/tool-contracts.md)
+- [Bot Design Guide](docs/bot-design-guide.md)
+- [Verification Policy](docs/verification-policy.md)
+- License: [MIT License](LICENSE)
