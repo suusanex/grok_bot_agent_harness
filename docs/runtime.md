@@ -1,0 +1,80 @@
+# 共通 Runtime 仕様
+
+`scripts/Run-BotRuntime.cs`（`harness/scripts/Run-BotRuntime.cs`）は、起動元 Bot の種類や業務内容から独立して、受付保全・外部カタログによる権限制御・判断起動・記憶差分検査・Git 公開・障害回復を担当します。契約版は `issue23-runtime-1` です。
+
+## 外部カタログ (`bots/catalog.json`)
+
+共通 Runtime はコード内に固有の Bot 名やファイルパスを持たず、`BotCatalog.Resolve(flags)` により次の順序でカタログを解決します。
+
+1. `--catalog <file>` が指定された場合はそのファイルを読む。
+2. 省略時はカレントディレクトリの `./bots/catalog.json` を読む。
+3. いずれも存在しない場合は `usage` エラーで終了する（既定 Bot への暗黙フォールバックは行わない）。
+
+### スキーマ
+
+利用可能な能力は共通 Runtime 固定の組み込み 5 能力（`notion-fetch`、`x-fetch`、`notion-question`、`hatena-save`、`native-reply`）のみです。カタログのトップレベルに独自の `capabilities` 配列を定義することはできません。
+
+```json
+{
+  "resources": [
+    {
+      "resource_id": "shared-profile",
+      "path": "shared/profile.md",
+      "writers": ["sample-x-advisor"],
+      "merge_chat_updates": true
+    }
+  ],
+  "bots": [
+    {
+      "bot_id": "sample-x-advisor",
+      "outreach": true,
+      "allow_dot_exchange": false,
+      "resources": ["shared-profile", "sample-x-state"],
+      "capabilities": ["x-fetch", "native-reply"],
+      "capability_descriptions": {
+        "x-fetch": "必要に応じてBot固有の補足を上書きする（任意）"
+      },
+      "peer_bots": [],
+      "reference_files": ["bots/sample-x-advisor/introduction.md"],
+      "reference_directories": [
+        { "path": "shared/evidence", "extensions": [".md"] }
+      ]
+    }
+  ]
+}
+```
+
+- `resources[].path`、`reference_files[]`、`reference_directories[].path`: リポジトリルート基準の安全な相対 POSIX パスのみ許可（`..`・絶対パス・`\`・`:` は拒否）。
+- `resources[].merge_chat_updates`（任意、既定 `false`）: `true` の資源はチャット起因の `step == 1` `updated` 公開時に `Outreach` の競合耐性マージ（`MemoryMerge`）対象になります。
+- `bots[].allow_dot_exchange`（任意、既定 `false`）: `true` の Bot だけを `dot-exchange` 入口が受理します。
+- `bots[].capability_descriptions`（任意）: 指定した能力の `PromptDescription` を Bot 固有文言へ上書きできます（キーは `bots[].capabilities` の部分集合に限定）。
+- `bots[].peer_bots`（任意）: `outreach == true` の通知・受領確認時に、共有する配信履歴（`bots/<peer>/history.md`、`outreach-attempts.jsonl`）の前提ハッシュ照合対象に加えます。
+
+## 実行入口と状態遷移
+
+### 1. Outreach 経路（`start` / `result` / `publish`）
+
+1 イベントキーごとに決定的なイベント ID（`event-<sha256>`）を割り当て、`DATA/events/<eventId>/` で排他ロック・段階管理・Git 公開を行います。
+
+- **`start`**: `phase` に応じて新規受付または中断再開（`preparing` → 再試行、`ready` → 次工程、`--recover-gateway true` → `judging` 回収、`--reuse-decision true` → `decision_invalid` 再検査）を実行し、`execute` または `finished` を返します。
+- **`result`**: `waiting` 中の `operation_id` に対して実結果 JSON を保存・公開し、`native-reply` 以外なら Round 2 以降の再判断（`Think()`）へ進みます。
+- **`publish`**: `publishing` で Git push に失敗した公開差分を再実行・単一再ベースラインします。
+
+### 2. Dot 独立ホスト経路（`dot-exchange`）
+
+Business 版 Dot 等から接続 PC サンドボックス経由で共有ディレクトリ（`DATA/dot-exchange/<sha256(bot|event)>/`）に置かれた `request.json` と `result-<opId>.json` を `--mode once` または `--mode watch`（`FileSystemWatcher` イベント駆動、`Error` 時自動再構築、保険の `--fallback-seconds`）で処理し、内部で `Outreach` へ委譲します。
+
+- 排他マーカー: Dot 側は実行前に `started-<opId>.json` を `CreateNew` で排他確保し、完了時に `result-<opId>.json` を原子保存します。ホスト側は `started-<opId>.json` がない `result-<opId>.json` を `missing_started_marker` として拒否します。
+- 重複通知防止: `native-reply` の `prepared` 公開後に投稿する場合も `delivered-<opId>.json` の `CreateNew` 排他で一度だけ投稿します。
+
+### 3. 低レベル Host 経路
+
+個別検証・段階制御用に `accept` / `read-view` / `submit-decision` / `return-result` / `resume` / `recover-publication` / `record-delivery` / `judge` サブコマンドを提供します。外部書込み能力（`CapabilityEffect.Write`）は低レベル `RuntimeHost` では `capability_uninspected` で停止し、検査を伴う `Outreach` 経路のみで引き渡されます。
+
+## 事前ビルドと常駐ランチャー
+
+ホスト常駐等で起動時間を短縮する場合は `Run-BotRuntime.cs` を事前発行し、[scripts/Invoke-DotRuntime.ps1](../scripts/Invoke-DotRuntime.ps1) または直接バイナリから実行します。
+
+```powershell
+dotnet publish scripts/Run-BotRuntime.cs -p:PublishAot=false --no-self-contained -o scripts/bin/dot-runtime
+```
