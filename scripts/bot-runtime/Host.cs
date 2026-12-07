@@ -138,6 +138,8 @@ sealed class RuntimeHost
         var state = await LoadRequiredAsync(intakeId);
         var operation = state.Operations.FirstOrDefault(item => item.OperationId == operationId);
         if (operation is null) return Blocked(state, "unknown_operation", "stop");
+        if (operation.CapabilityId == "native-reply")
+            return Blocked(state, "delivery_use_record_delivery", "record_delivery");
         try
         {
             if (operation.State is not ("handed_off" or "result_recorded"))

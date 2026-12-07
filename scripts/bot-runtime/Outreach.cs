@@ -171,7 +171,7 @@ static class Outreach
                 await GitProcess.RequiredAsync(work, "checkout", "--detach", revision);
             var input = File.ReadAllText(Path.Combine(dir, "input.txt"));
             var resources = catalog.Readable(bot);
-            var texts = resources.ToDictionary(r => r.ResourceId, r => File.ReadAllText(Path.Combine(work, r.RelativePath)).Replace("\r\n", "\n"));
+            var texts = resources.ToDictionary(r => r.ResourceId, r => File.ReadAllText(PathSafety.Combine(work, r.RelativePath)).Replace("\r\n", "\n"));
             var role = $"bots/{bot.BotId}/role.md";
             var historyBases = new Dictionary<string, string>();
             var attemptPath = $"bots/{bot.BotId}/outreach-attempts.jsonl";
@@ -186,7 +186,7 @@ static class Outreach
                     foreach (var file in new[] { "history.md", "outreach-attempts.jsonl" })
                     {
                         var relative = $"bots/{owner}/{file}";
-                        var path = Path.Combine(work, relative);
+                        var path = PathSafety.Combine(work, relative);
                         if (!File.Exists(path)) { historyBases[relative] = "missing"; continue; }
                         var snapshot = File.ReadAllText(path).Replace("\r\n", "\n");
                         historyBases[relative] = Hashing.Sha256(snapshot);
@@ -237,7 +237,7 @@ static class Outreach
                 string[] SnapshotPaths()
                 {
                     var paths = resources.Select(r => r.RelativePath).Prepend(role)
-                        .Concat(historyBases.Keys.Where(path => File.Exists(Path.Combine(work, path))));
+                        .Concat(historyBases.Keys.Where(path => File.Exists(PathSafety.Combine(work, path))));
                     paths = paths.Concat(catalog.ReferencePaths(bot, work));
                     for (int prior = 1; prior < step; prior++)
                         paths = paths.Concat([prefix + $"decision-{prior}.json", prefix + $"result-{prior}.json"]);
@@ -276,61 +276,60 @@ static class Outreach
                 throw new RuntimeFailure("decision", "Missing decision.json; input and agent log preserved in " + dir);
             }
             var raw = File.ReadAllText(decisionFile);
-            var decision = JsonHelp.ParseObject(raw);
-            var outcome = JsonHelp.RequiredString(decision, "outcome");
-            _ = JsonHelp.RequiredString(decision, "reason");
-            if (outcome is not ("notify" or "quiet" or "uncertain" or "updated" or "operation"))
-                throw new RuntimeFailure("decision", "Unknown outcome");
-            if (decision["memory_updates"] is not (null or JsonArray) || decision["operation"] is not (null or JsonObject))
-                throw new RuntimeFailure("decision", "Malformed memory_updates or operation");
-            var op = decision["operation"] as JsonObject;
-            if ((op != null) != (outcome is "notify" or "operation")) throw new RuntimeFailure("decision", "Operation/outcome mismatch");
-            if (op != null)
+            JsonObject decision;
+            string outcome;
+            JsonObject? op;
+            Dictionary<string, string> changed;
+            try
             {
-                var cap = JsonHelp.RequiredString(op, "capability_id");
-                var args = JsonHelp.RequiredObject(op, "arguments");
-                bool HasText(string key) => args[key] is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text);
-                var explicitWrite = cap switch
+                decision = JsonHelp.ParseObject(raw);
+                outcome = JsonHelp.RequiredString(decision, "outcome");
+                _ = JsonHelp.RequiredString(decision, "reason");
+                if (outcome is not ("notify" or "quiet" or "uncertain" or "updated" or "operation"))
+                    throw new RuntimeFailure("decision", "Unknown outcome");
+                if (decision["memory_updates"] is not (null or JsonArray) || decision["operation"] is not (null or JsonObject))
+                    throw new RuntimeFailure("decision", "Malformed memory_updates or operation");
+                op = decision["operation"] as JsonObject;
+                if ((op != null) != (outcome is "notify" or "operation"))
+                    throw new RuntimeFailure("decision", "Operation/outcome mismatch");
+                if (op != null)
                 {
-                    "notion-question" => HasText("target") && HasText("question"),
-                    "hatena-save" => HasText("url"),
-                    _ => false
-                };
-                if (gateway && outcome == "notify" && (BotCatalog.AllowsRegisteredFetch(bot, cap) || explicitWrite))
-                {
-                    outcome = "operation";
-                    decision["outcome"] = outcome;
-                    raw = decision.ToJsonString();
-                }
-                if (!bot.Capabilities.Contains(cap))
-                {
-                    Save("decision_invalid");
-                    throw new RuntimeFailure("capability", "Unexpected capability: " + cap);
-                }
-                if (gateway && cap == "notion-question" && !explicitWrite)
-                {
-                    Save("decision_invalid");
-                    throw new RuntimeFailure("decision", "Expected notion-question target and question text");
-                }
-                if ((cap == "native-reply") != (outcome == "notify"))
-                {
-                    Save("decision_invalid");
-                    throw new RuntimeFailure("decision", $"Invalid outcome/capability pair: {outcome} / {cap}");
-                }
-                try
-                {
+                    var cap = JsonHelp.RequiredString(op, "capability_id");
+                    var args = JsonHelp.RequiredObject(op, "arguments");
+                    bool HasText(string key) => args[key] is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text);
+                    var explicitWrite = cap switch
+                    {
+                        "notion-question" => HasText("target") && HasText("question"),
+                        "hatena-save" => HasText("url"),
+                        _ => false
+                    };
+                    if (gateway && outcome == "notify" && (BotCatalog.AllowsRegisteredFetch(bot, cap) || explicitWrite))
+                    {
+                        outcome = "operation";
+                        decision["outcome"] = outcome;
+                        raw = decision.ToJsonString();
+                    }
+                    if (!bot.Capabilities.Contains(cap))
+                        throw new RuntimeFailure("capability", "Unexpected capability: " + cap);
+                    if (cap == "notion-question" && !explicitWrite)
+                        throw new RuntimeFailure("decision", "Expected notion-question target and question text");
+                    if ((cap == "native-reply") != (outcome == "notify"))
+                        throw new RuntimeFailure("decision", $"Invalid outcome/capability pair: {outcome} / {cap}");
                     BotCatalog.ValidateArguments(BotCatalog.GetCapability(cap), args);
+                    if (cap == "hatena-save" && (!Uri.TryCreate(JsonHelp.RequiredString(args, "url"), UriKind.Absolute, out var url) || url.Scheme is not ("https" or "http")))
+                        throw new RuntimeFailure("capability", "Expected article URL");
                 }
-                catch (RuntimeFailure)
-                {
-                    Save("decision_invalid");
-                    throw;
-                }
-                if (cap == "hatena-save" && (!Uri.TryCreate(JsonHelp.RequiredString(args, "url"), UriKind.Absolute, out var url) || url.Scheme is not ("https" or "http")))
-                {
-                    Save("decision_invalid");
-                    throw new RuntimeFailure("capability", "Expected article URL");
-                }
+                changed = MemoryDiff.Apply(catalog, bot, texts, decision["memory_updates"] as JsonArray ?? [], step == 1 ? ["intake"] : ["intake", "result"]);
+            }
+            catch (System.Text.Json.JsonException ex)
+            {
+                Save("decision_invalid");
+                throw new RuntimeFailure("decision", "Malformed decision JSON: " + ex.Message);
+            }
+            catch (RuntimeFailure)
+            {
+                Save("decision_invalid");
+                throw;
             }
             var writes = new Dictionary<string, string> { [prefix + $"decision-{step}.json"] = raw };
             if (step == 1) writes[prefix + "input.txt"] = input;
@@ -366,7 +365,6 @@ static class Outreach
                 };
                 writes[attemptPath] = priorAttempts + attempt.ToJsonString() + "\n";
             }
-            var changed = MemoryDiff.Apply(catalog, bot, texts, decision["memory_updates"] as JsonArray ?? [], step == 1 ? ["intake"] : ["intake", "result"]);
             foreach (var r in resources.Where(r => changed[r.ResourceId] != texts[r.ResourceId]))
             {
                 writes[r.RelativePath] = changed[r.ResourceId];
@@ -476,7 +474,7 @@ static class Outreach
         var path = mergeTarget.RelativePath;
         if (!request.RequiredHashes.TryGetValue(path, out var hash) || decision["memory_updates"] is not JsonArray updates)
             return request;
-        var original = File.ReadAllText(Path.Combine(work, path)).Replace("\r\n", "\n");
+        var original = File.ReadAllText(PathSafety.Combine(work, path)).Replace("\r\n", "\n");
         if (Hashing.Sha256(original) != hash) return request;
         var edits = new JsonArray(updates.Where(e => e?["resource_id"]?.ToString() == resource).Select(e => e!.DeepClone()).ToArray());
         if (edits.Count == 0) return request;
@@ -493,7 +491,7 @@ static class Outreach
         bases.Remove(path);
         foreach (var relative in catalog.Readable(bot).Where(r => r.ResourceId != resource).Select(r => r.RelativePath).Append($"bots/{bot.BotId}/role.md"))
         {
-            var fullPath = Path.Combine(work, relative);
+            var fullPath = PathSafety.Combine(work, relative);
             bases.TryAdd(relative, File.Exists(fullPath) ? Hashing.Sha256(File.ReadAllText(fullPath).Replace("\r\n", "\n")) : "missing");
         }
         return request with { RequiredHashes = bases, Merge = new MemoryMerge(bot.BotId, resource, edits) };

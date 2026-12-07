@@ -33,6 +33,7 @@ static class RuntimeSelfTest
         await TestRecoverKeepsResultMismatchAsync();
         await TestCatalogLoadAndResolutionAsync();
         await TestSubmoduleGitlinkCompatibilityAsync();
+        await TestRemediatedBoundariesAsync();
         await TestDecisionPromptStatesRequiredFieldsAsync();
     }
 
@@ -775,6 +776,103 @@ static class RuntimeSelfTest
         Expect(tree.Contains("160000 commit ", StringComparison.Ordinal), "submodule gitlink was lost or modified: " + tree);
     }
 
+    private static async Task TestRemediatedBoundariesAsync()
+    {
+        // SI-001: Symlink / NTFS junction escaping root must fail PathSafety.Combine.
+        var linkTestRoot = Path.Combine(Path.GetTempPath(), "bot-link-test-" + Guid.NewGuid().ToString("N")[..8]);
+        var workRoot = Path.Combine(linkTestRoot, "work");
+        var outsideDir = Path.Combine(linkTestRoot, "outside");
+        Directory.CreateDirectory(workRoot);
+        Directory.CreateDirectory(outsideDir);
+        await File.WriteAllTextAsync(Path.Combine(outsideDir, "secret.txt"), "secret", Utf8);
+        var junctionPath = Path.Combine(workRoot, "escape-link");
+        try
+        {
+            var createdLink = false;
+            if (OperatingSystem.IsWindows())
+            {
+                var start = new System.Diagnostics.ProcessStartInfo("cmd", $"/c mklink /J \"{junctionPath}\" \"{outsideDir}\"")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using var proc = System.Diagnostics.Process.Start(start);
+                if (proc is not null)
+                {
+                    await proc.WaitForExitAsync();
+                    createdLink = proc.ExitCode == 0;
+                }
+            }
+            else
+            {
+                Directory.CreateSymbolicLink(junctionPath, outsideDir);
+                createdLink = true;
+            }
+            if (createdLink)
+            {
+                Expect((await ThrowsAsync(() => { PathSafety.Combine(workRoot, "escape-link/secret.txt"); return Task.CompletedTask; })).Code == "path",
+                    "symlink/junction escape outside root was accepted by PathSafety.Combine");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(junctionPath)) Directory.Delete(junctionPath, false);
+            if (Directory.Exists(linkTestRoot)) Directory.Delete(linkTestRoot, true);
+        }
+
+        // SI-002: ReturnResultAsync rejects native-reply without mutating state so RecordDeliveryAsync still succeeds.
+        await using var replyFx = await Fixture.CreateAsync("reply-guard");
+        var presented = await replyFx.DriveToExecuteAsync("digest-advisor", "reply", "reply-guard-1",
+            ("reply", "native-reply", new JsonObject { ["body"] = "返信本文" }));
+        var opId = Str(presented.Action, "operation_id");
+        var replyArgs = new JsonObject { ["body"] = "返信本文" }.ToJsonString();
+        var nativeReturnJson = new JsonObject
+        {
+            ["operation_id"] = opId,
+            ["capability_id"] = "native-reply",
+            ["namespace"] = replyFx.NamespaceName,
+            ["environment"] = "production",
+            ["request_hash"] = Hashing.Sha256("native-reply\n" + replyArgs),
+            ["status"] = "succeeded",
+            ["body"] = "sent"
+        }.ToJsonString();
+        var rejectedReturn = await replyFx.Host.ReturnResultAsync(presented.IntakeId, opId, nativeReturnJson);
+        Expect(Code(rejectedReturn) == "delivery_use_record_delivery" && Str(rejectedReturn, "resume") == "record_delivery",
+            "ReturnResultAsync did not reject native-reply cleanly: " + rejectedReturn.ToJsonString());
+        Expect(replyFx.Load(presented.IntakeId).Operations[0].State == "handed_off",
+            "ReturnResultAsync mutated native-reply operation state");
+        var delivered = await replyFx.Host.RecordDeliveryAsync(opId, new JsonObject
+        {
+            ["operation_id"] = opId,
+            ["body_sha256"] = Hashing.Sha256("返信本文"),
+            ["statement"] = "shown"
+        }.ToJsonString());
+        Expect(Kind(delivered) == "finished" && Str(delivered, "reason") == "delivery_recorded",
+            "RecordDeliveryAsync failed after rejected ReturnResultAsync");
+
+        // SI-003: Non-string sources element in MemoryDiff throws RuntimeFailure("memory_source") instead of InvalidOperationException.
+        await using var srcFx = await Fixture.CreateAsync("mem-source");
+        var acc = await srcFx.AcceptAsync("x-post-watcher", "production", "thread", "non-string source", "src-type-1");
+        var badUpdate = new JsonObject
+        {
+            ["resource_id"] = "shared-profile",
+            ["before"] = "関心: 安定",
+            ["after"] = "関心: 更新",
+            ["sources"] = new JsonArray(123)
+        };
+        var badRes = await srcFx.Host.SubmitDecisionAsync(Str(acc, "intake_id"), Decision(acc, "complete", [badUpdate]));
+        Expect(Code(badRes) == "memory_source", "non-string source did not return memory_source: " + badRes.ToJsonString());
+
+        // SI-006: Publisher.RemotesMatch enforces case-sensitive URL paths and platform-aware local path comparison.
+        Expect(Publisher.RemotesMatch("https://github.com/org/Repo.git", "https://GITHUB.COM/org/Repo.git"),
+            "identical URL path with different host casing should match");
+        Expect(!Publisher.RemotesMatch("https://github.com/org/Repo.git", "https://github.com/org/repo.git"),
+            "different URL path casing matched as identical remote");
+        Expect(!Publisher.RemotesMatch("git@github.com:org/Repo.git", "git@github.com:org/repo.git"),
+            "different SCP URL path casing matched as identical remote");
+    }
+
     private static async Task TestDecisionPromptStatesRequiredFieldsAsync()
     {
         await using var fx = await Fixture.CreateAsync("prompt");
@@ -1216,6 +1314,34 @@ static class RuntimeSelfTest
             Expect(validOutreach["status"]?.ToString() == "execute" && validOutreach["operation"]?["capability_id"]?.ToString() == "x-fetch",
                 "Outreach rejected valid x-fetch: " + tag);
         }
+
+        // SI-004 & SI-005: Persist decision_invalid across all decision validation errors & enforce notion-question on Grok backend.
+        flags["bot"] = "x-post-watcher";
+        flags["event"] = "outreach-malformed-json";
+        var malformedErr = await ThrowsAsync(() => Start("{not-json"));
+        Expect(malformedErr.Code == "decision" && (await Start("unused"))["status"]?.ToString() == "decision_invalid",
+            "malformed decision JSON did not persist decision_invalid");
+        flags["reuse-decision"] = "true";
+        var malId = Outreach.ComputeEventId(fx.Remote, "main", "x-post-watcher", "outreach-malformed-json");
+        File.WriteAllText(Path.Combine(fx.DataRoot, "events", malId, "agent", "round-1", "decision.json"),
+            """{"outcome":"quiet","reason":"fixed"}""");
+        var reused = await Outreach.RunAsync("start", new Dictionary<string, string>(flags), _ => throw new InvalidOperationException("model called on reuse-decision"));
+        Expect(reused["status"]?.ToString() == "finished" && reused["outcome"]?.ToString() == "quiet",
+            "reuse-decision did not recover from decision_invalid: " + reused.ToJsonString());
+        flags.Remove("reuse-decision");
+
+        flags["event"] = "outreach-nonstring-source";
+        var nonStrErr = await ThrowsAsync(() => Start(
+            """{"outcome":"updated","reason":"x","memory_updates":[{"resource_id":"shared-profile","before":"今回の記事だけ見送り","after":"変更","sources":[123]}]}"""));
+        Expect(nonStrErr.Code == "memory_source" && (await Start("unused"))["status"]?.ToString() == "decision_invalid",
+            "MemoryDiff source failure did not persist decision_invalid");
+
+        flags["bot"] = "task-advisor";
+        flags["event"] = "outreach-grok-notion-question-missing";
+        var grokQuestionErr = await ThrowsAsync(() => Start(
+            """{"outcome":"operation","reason":"質問","operation":{"capability_id":"notion-question","arguments":{"target":"進捗"}}}"""));
+        Expect(grokQuestionErr.Code == "decision" && (await Start("unused"))["status"]?.ToString() == "decision_invalid",
+            "Grok backend accepted incomplete notion-question or did not persist decision_invalid");
     }
 
     private sealed class Fixture : IAsyncDisposable

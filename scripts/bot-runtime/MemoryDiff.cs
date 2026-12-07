@@ -24,7 +24,8 @@ static class MemoryDiff
             if (sources.Count == 0) throw new RuntimeFailure("memory_source", "Memory update requires a source.");
             foreach (var source in sources)
             {
-                var sourceId = source?.GetValue<string>() ?? "";
+                if (source is not JsonValue sourceVal || !sourceVal.TryGetValue<string>(out var sourceId) || string.IsNullOrWhiteSpace(sourceId))
+                    throw new RuntimeFailure("memory_source", "Memory update source must be a non-empty string.");
                 if (!evidenceRefs.Contains(sourceId))
                     throw new RuntimeFailure("memory_source", "Source is not preserved evidence: " + sourceId);
             }

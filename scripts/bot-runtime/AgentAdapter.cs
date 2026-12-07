@@ -103,7 +103,7 @@ static class AgentAdapter
         var included = new JsonObject();
         foreach (var path in paths)
         {
-            var file = new FileInfo(Path.Combine(workspace, path));
+            var file = new FileInfo(PathSafety.Combine(workspace, path));
             snapshot.AppendLine($"--- {path} ({file.Length} bytes) ---");
             if (file.Length <= 64 * 1024 && snapshot.Length < 256 * 1024 && !path.StartsWith("intake/", StringComparison.Ordinal))
             {

@@ -92,7 +92,7 @@ sealed class Publisher
     private async Task EnsureRemoteAsync()
     {
         var actual = await GitProcess.RequiredAsync(cache, "remote", "get-url", "origin");
-        if (!string.Equals(NormalizeRemote(actual), NormalizeRemote(remote), StringComparison.OrdinalIgnoreCase))
+        if (!RemotesMatch(actual, remote))
             throw new RuntimeFailure("remote_mismatch", "Origin does not match the adopted remote.");
     }
 
@@ -259,10 +259,35 @@ sealed class Publisher
             || text.Contains("fetch first", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string NormalizeRemote(string path)
+    internal static bool RemotesMatch(string actual, string expected)
     {
-        var trimmed = path.Trim();
-        if (trimmed.Contains("://", StringComparison.Ordinal)) return trimmed;
-        return Path.GetFullPath(trimmed).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
+        var a = actual.Trim().TrimEnd('/');
+        var e = expected.Trim().TrimEnd('/');
+        if (Uri.TryCreate(a, UriKind.Absolute, out var ua) && !ua.IsFile &&
+            Uri.TryCreate(e, UriKind.Absolute, out var ue) && !ue.IsFile)
+        {
+            return string.Equals(ua.Scheme, ue.Scheme, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(ua.Host, ue.Host, StringComparison.OrdinalIgnoreCase)
+                && ua.Port == ue.Port
+                && string.Equals(ua.AbsolutePath.TrimEnd('/'), ue.AbsolutePath.TrimEnd('/'), StringComparison.Ordinal);
+        }
+        if (a.Contains("://", StringComparison.Ordinal) || e.Contains("://", StringComparison.Ordinal) ||
+            LooksLikeScpRemote(a) || LooksLikeScpRemote(e))
+        {
+            return string.Equals(a, e, StringComparison.Ordinal);
+        }
+        var normA = Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
+        var normE = Path.GetFullPath(e).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Replace('\\', '/');
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(normA, normE, comparison);
+    }
+
+    private static bool LooksLikeScpRemote(string value)
+    {
+        if (Path.IsPathRooted(value)) return false;
+        var colon = value.IndexOf(':');
+        if (colon <= 1) return false;
+        var slash = value.IndexOf('/');
+        return slash < 0 || colon < slash;
     }
 }

@@ -95,8 +95,10 @@ sealed class BotCatalog
             if (!Directory.Exists(full)) continue;
             foreach (var path in Directory.EnumerateFiles(full).Order(StringComparer.Ordinal))
             {
+                var rel = dir.RelativePath + "/" + Path.GetFileName(path);
+                _ = PathSafety.Combine(workspace, rel);
                 if (dir.Extensions.Length == 0 || dir.Extensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase))
-                    yield return dir.RelativePath + "/" + Path.GetFileName(path);
+                    yield return rel;
             }
         }
     }
