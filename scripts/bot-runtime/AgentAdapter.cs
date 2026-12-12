@@ -121,6 +121,7 @@ static class AgentAdapter
             {File.ReadAllText(promptPath)}
             以下は初期資料。任意の補助として、このリポジトリの判断時点 {revision} のディレクトリ一覧・ファイル本文を参照できる。
             この補助を使う場合の応答例：{"""{"git_read":{"path":".","offset":0}}"""}。path はリポジトリ相対（ルートは .）、offset は UTF-16 位置（省略時0）。再読可。
+            一覧は通常は探索用。一覧の内容・網羅性自体が判断の前提なら git_read に "require_listing":true を含めると、直下の名前・種別を公開時に照合する。
             {snapshot}
             """;
         const int maxMessageBytes = 4 * 1024 * 1024;
@@ -192,16 +193,22 @@ static class AgentAdapter
         var type = await GitProcess.RunAsync(workspace, "cat-file", "-t", spec);
         if (type.Code != 0) return $"Git資料 {path}: この版に存在しないか参照できません。";
         var tree = type.Stdout.Trim() == "tree";
+        var requireListing = false;
+        if (read["require_listing"] is not null &&
+            (read["require_listing"] is not JsonValue flag || !flag.TryGetValue<bool>(out requireListing)))
+            return "Git資料: require_listing は真偽値です。";
+        if (requireListing && !tree) return $"Git資料 {path}: 一覧の対象はディレクトリです。";
         var result = tree
-            ? await GitProcess.RunAsync(workspace, "ls-tree", "-z", spec)
+            ? await GitProcess.ListTreeAsync(workspace, revision, path)
             : await GitProcess.RunAsync(workspace, "cat-file", "blob", spec);
         if (result.Code != 0) return $"Git資料 {path}: 本文を取得できません。";
-        var content = tree ? result.Stdout.Replace('\0', '\n') : result.Stdout;
+        var content = result.Stdout;
         if (offset > content.Length || (offset < content.Length && char.IsLowSurrogate(content[offset])))
             return $"Git資料 {path}: offset が範囲外または文字の途中です。length={content.Length}";
         var end = offset + Math.Min(32768, content.Length - offset);
         if (end < content.Length && char.IsHighSurrogate(content[end - 1])) end--;
         if (!tree) included[path] = Hashing.Sha256(content.Replace("\r\n", "\n"));
+        else if (requireListing) included[path] = "tree:" + Hashing.Sha256(content);
         return $"Git資料 {path} offset={offset} next={end} length={content.Length}\n" + content[offset..end];
     }
 

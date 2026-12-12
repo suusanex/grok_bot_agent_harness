@@ -201,7 +201,12 @@ sealed class Publisher
     {
         foreach (var pair in required)
         {
-            if (!string.Equals(await BlobHashAsync(pair.Key, revision), pair.Value, StringComparison.Ordinal)) return false;
+            if (pair.Value.StartsWith("tree:", StringComparison.Ordinal))
+            {
+                var listing = await GitProcess.ListTreeAsync(cache, revision ?? "origin/" + branch, pair.Key);
+                if (listing.Code != 0 || "tree:" + Hashing.Sha256(listing.Stdout) != pair.Value) return false;
+            }
+            else if (!string.Equals(await BlobHashAsync(pair.Key, revision), pair.Value, StringComparison.Ordinal)) return false;
         }
         return true;
     }

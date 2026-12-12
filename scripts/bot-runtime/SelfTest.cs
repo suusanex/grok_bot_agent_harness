@@ -1163,15 +1163,14 @@ static class RuntimeSelfTest
         Expect(ask["status"]?.ToString() == "execute" && ask["operation"]?["capability_id"]?.ToString() == "notion-question",
             "explicit question was rejected or treated as a notification");
         Expect((await Start(question))["status"]?.ToString() == "waiting", "question handed off twice");
-        flags["event"] = "stale-gateway-read";
-        var changedInput = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
+        Task<JsonObject> ReadAndPublish(string change, bool requireListing) => Outreach.RunAsync("start", flags, async round =>
         {
             const string path = "bots/digest-advisor/history.md";
             var content = await fx.ShowAsync(path);
             var revision = File.ReadAllText(Path.Combine(round, "revision.txt"));
             var requests = new (string Path, int Offset, string Expected)[]
             {
-                (".", 0, "bots"), ("bots/digest-advisor", 0, "history.md"),
+                (".", 0, "bots"), ("bots/digest-advisor", 0, "history.md"), ("bots/digest-advisor", 0, "history.md"),
                 ("../escape", 0, "相対パス"), ("HEAD:private", 0, "相対パス"),
                 ("missing", 0, "存在しない"), (path, -1, "0以上"), (path, int.MaxValue, "範囲外"),
                 (path, 0, "receipt-01"), (path, 0, "receipt-01")
@@ -1187,7 +1186,7 @@ static class RuntimeSelfTest
                     else
                         Expect(message.Contains(requests[turn - 1].Expected), "unexpected Git response: " + message);
                     var body = turn < requests.Length
-                        ? new JsonObject { ["git_read"] = new JsonObject { ["path"] = requests[turn].Path, ["offset"] = requests[turn].Offset } }.ToJsonString()
+                        ? new JsonObject { ["git_read"] = new JsonObject { ["path"] = requests[turn].Path, ["offset"] = requests[turn].Offset, ["require_listing"] = requireListing && turn == 1 } }.ToJsonString()
                         : question;
                     turn++;
                     var envelope = new JsonObject { ["status"] = "ok", ["result"] = new JsonObject
@@ -1195,12 +1194,21 @@ static class RuntimeSelfTest
                     return Task.FromResult(new AgentRun(0, envelope.ToJsonString(), "", false));
                 });
             var reads = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(round, "gateway-read-hashes.json")));
-            Expect(response.ExitCode == 0 && turn == requests.Length + 1 && reads.Count == 2 &&
+            Expect(response.ExitCode == 0 && turn == requests.Length + 1 && reads.Count == (requireListing ? 3 : 2) &&
+                reads.ContainsKey("bots/digest-advisor") == requireListing &&
                 reads[path]?.ToString() == Hashing.Sha256(content.Replace("\r\n", "\n")), "unlisted reread lost evidence");
-            await fx.PushFileAsync(path, content + "\n新しい紹介\n");
+            await fx.PushFileAsync(change, content + "\n新しい紹介\n");
             File.WriteAllText(Path.Combine(round, "decision.json"), JsonHelp.ParseObject(response.Stdout)["result"]!["payloads"]![0]!["text"]!.ToString());
             return new AgentRun(0, "", "", false);
-        }));
+        });
+        flags["event"] = "exploratory-listing";
+        var exploratory = await ReadAndPublish("bots/digest-advisor/other.md", false);
+        Expect(exploratory["status"]?.ToString() == "execute", "unrelated discovery blocked publication");
+        flags["event"] = "required-listing";
+        var staleTree = await ThrowsAsync(() => ReadAndPublish("bots/digest-advisor/new.md", true));
+        Expect(staleTree.Code == "premise_changed", "required listing change was missed");
+        flags["event"] = "stale-gateway-read";
+        var changedInput = await ThrowsAsync(() => ReadAndPublish("bots/digest-advisor/history.md", true));
         Expect(changedInput.Code == "premise_changed", "Gateway handed off a decision after a supplied file changed");
         flags["event"] = "ambiguous-question";
         var ambiguous = await ThrowsAsync(() => Start("""{"outcome":"notify","reason":"最新値を読む","operation":{"capability_id":"notion-question","arguments":{"target":"進捗"}}}"""));
