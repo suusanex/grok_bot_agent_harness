@@ -10,9 +10,9 @@ sealed class BotCatalog
     private static readonly CapabilityDefinition[] BuiltInCapabilities =
     [
         new("notion-fetch", CapabilityEffect.Read, ["target"],
-            "起動元BotのNotion接続による指定ページの指定範囲読取。進捗や記載が結論を変え、判断担当自身のNotion連携では対象ページや必要項目を読めない場合に限り、arguments.target に読取対象と不足項目（指定範囲）を絞って必須指定する。判断担当自身のNotion連携で対象を読めるなら自分で読み、この操作は発行しない。結果は取得元・範囲・実際の記載（または未取得理由）として返る。"),
+            "起動元BotのNotion接続による指定ページの指定範囲読取。arguments.target は対象と範囲。結果は取得元・範囲・実際の記載（または未取得理由）として返る。"),
         new("x-fetch", CapabilityEffect.Read, ["kind"],
-            "起動元Grok BotのX接続による読取専用操作。arguments.kind に \"search\"（Xの投稿検索）・\"bookmarks\"（本人のXブックマーク読取）・\"likes\"（本人のXいいね読取）のいずれかを必須指定し、\"search\" では arguments.query（クエリ・期間・対象アカウント等）、\"bookmarks\"・\"likes\" では arguments.range（件数・期間等の取得範囲）を必須指定する。公開投稿検索も、その受付で必要な対象・範囲を判断担当自身の検索・取得手段（x_searchや公開Web等）で取得できるなら自分で調べ、重複依頼しない。自身の手段では不足する公開投稿検索範囲や本人認証が必要なブックマーク・いいね読取をGrok側で補える場合（または本人が取得元を明示指定した場合）にのみ使う。結果は取得元・範囲・投稿本文・URL・発信者・日時（または利用不能）として返る。"),
+            "起動元Grok BotのX接続による読取専用操作。arguments.kind に \"search\"（Xの投稿検索）・\"bookmarks\"（本人のXブックマーク読取）・\"likes\"（本人のXいいね読取）のいずれかを必須指定し、\"search\" では arguments.query（クエリ・期間・対象アカウント等）、\"bookmarks\"・\"likes\" では arguments.range（件数・期間等の取得範囲）を必須指定する。結果は取得元・範囲・投稿本文・URL・発信者・日時（または利用不能）として返る。"),
         new("notion-question", CapabilityEffect.Write, [],
             "起動元BotのNotion接続による既存質問先への本人向け質問の登録・更新。読取の代用にはせず、既存条件下で arguments に target（対象）と question（質問文）を明示する。"),
         new("notion-append", CapabilityEffect.Write, ["body"],
@@ -37,6 +37,9 @@ sealed class BotCatalog
 
     public ResourceDefinition GetResource(string resourceId) =>
         Resources.FirstOrDefault(resource => resource.ResourceId == resourceId) ?? throw new RuntimeFailure("unknown_resource", "Resource is not registered: " + resourceId);
+
+    public static bool IsRegisteredWrite(string capabilityId) =>
+        BuiltInCapabilities.Any(item => item.CapabilityId == capabilityId && item.Effect == CapabilityEffect.Write);
 
     public static CapabilityDefinition GetCapability(string capabilityId) =>
         BuiltInCapabilities.FirstOrDefault(capability => capability.CapabilityId == capabilityId)

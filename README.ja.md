@@ -35,7 +35,7 @@ flowchart TB
 ## 特徴
 
 - **Git バックエンドによる状態・記憶の保全**: 受付原文・判断出力・記憶ファイル差分・操作結果・配信記録を Git コミットとして追跡し、競合検出（`premise_changed`）と冪等な再公開（`publish` / `recover-publication`）を行います。
-- **バックエンド主体の調査・判断**: 判断担当 LLM が自身の標準ツール・Git 資料・公開情報で調査を完結でき、起動元 Bot には固有認証が必要な読取・外部書込み・本人返信（`notion-fetch` / `x-fetch` / `notion-question` / `notion-append` / `hatena-save` / `native-reply`）だけを安全に委譲します。
+- **バックエンド主体の調査・判断**: 情報源・ツール・試行順は各バックエンドが選びます。カタログは起動元への代行依頼の契約であり、判断担当の手段を制限しません。
 - **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 6 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
 - **2 つの起動経路**:
   - **Outreach 経路 (`start` / `result` / `publish`)**: Grok CLI または OpenClaw Gateway を使った共通フロー。

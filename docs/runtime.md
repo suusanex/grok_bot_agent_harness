@@ -50,6 +50,12 @@
 - `bots[].capability_descriptions`（任意）: 指定した能力の `PromptDescription` を Bot 固有文言へ上書きできます（キーは `bots[].capabilities` の部分集合に限定）。
 - `bots[].peer_bots`（任意）: `outreach == true` の通知・受領確認時に、共有する配信履歴（`bots/<peer>/history.md`、`outreach-attempts.jsonl`）の前提ハッシュ照合対象に加えます。
 
+## 判断入力と任意のGit参照
+
+カタログの参照資料は初期情報です。Gateway では任意の応答 `{"git_read":{"path":".","offset":0}}` で判断時のコミットを探索できます。ルートは `.`、下位のディレクトリやファイルはリポジトリ相対パス。返却は一覧または本文で、offset は UTF-16 位置（省略時0）、next は続きの位置。再読可。取得不能や位置不正は同じセッションに理由を返します。1判断256要求、個別メッセージ4 MiBの上限、本文の公開前提ハッシュ検証は維持します。一覧は通常は探索用です。一覧自体の内容や網羅性が公開の前提なら `git_read` 内に `"require_listing":true` を指定できます。直下の名前・種別を公開時に照合し、変化した場合は `premise_changed` で止めます。通常の再読では解除されません。別の手段にこの契約は適用しません。
+
+Grok CLI のツール・権限・計画機能などは実行環境の設定に従います。実行前にその環境でタスクに必要な権限と非対話実行が成立することを確認してください。Runtime は権限の上書きをしません。
+
 ## 実行入口と状態遷移
 
 ### 1. Outreach 経路（`start` / `result` / `publish`）
@@ -78,6 +84,24 @@ END_BODY
 
 `DATA/events/<eventId>/agent/round-N/decision.json` は拡張子を維持した原文です。従来のJSONも読み、外側の `}` だけが欠けた場合は項目順を問わず補って検査します。本文の途中欠落、項目の重複、権限や差分の検査失敗は `decision_invalid` として残ります。候補なしや送達済みとは扱いません。
 
+#### 外部への書込みと再判断
+
+直接使う接続や手順の事前申告は不要です。エージェント自身が書き込んだ場合は、実行後に効果・対象・確認状態・根拠を報告します。最終判断では本文より前に1件1行で指定します（従来のJSONでは `external_effects` 配列）。
+
+```text
+external_effect: {"kind":"notion-append","arguments":{"body":"記録例"},"status":"succeeded","evidence":"保存先で該当行を確認"}
+```
+
+最終判断まで作業が続く場合は実行直後に報告できます。Gateway は `{"external_effect":報告オブジェクト}` だけを応答し、ホストが同じセッションを続ける前に `agent/round-N/effects.jsonl` に保存します。直接起動では同じファイルへ報告オブジェクトを1行ずつ追記します。これは操作依頼ではありません。秘密を含めず、`succeeded`（成功確認）、`unknown`（成否不明）、`failed`（失敗確認）、`unavailable`（実行不能）を区別します。
+
+判断を受理すると、受付の `state.json` の `effects` に自己申告（agent）と代行結果（runtime）を区別して保持し、以降の判断に渡します。自己申告欄自体は公開する判断JSONから除きます。自己申告は独立した確認ではありません。代行と同じ効果には同じ種類と引数を使い、それ以外の種類も申告できます。
+
+同一受付で `succeeded` または `unknown` の書込みを再度代行しません。追記は固定先への本文、質問は対象と質問文（改行を統一し前後の空白を除く）、記事保存は絶対URLで比較します。同義の別文や別URL、別受付は検出しないため、保存先でも重複を確認します。重複時は操作IDを発行せず、`result-N.json` に `not_dispatched` / `duplicate_effect` と元の状態を残し、元の操作IDまたは申告段階を示して判断を続けます。読取りや別対象の保存は妨げません。同じ重複が3回連続したら `duplicate_limit` で自動処理を止めます。
+
+中断時は同じ受付の報告ファイル・判断原文・代行結果・保存先を照合します。最終判断の回収・再検査でも同じ段階の報告を使います。途中報告だけでは判断完了になりません。書込みから報告までの中断はホストから観測できず、記録がなくても未実行とは限りません。成否を確認できない場合は不明のまま止め、再送や別受付への入れ直しはしません。旧版にはこの記録がないため進行中の交換を終えてから更新します。
+
+低レベルHostの再判断では、`results.md` に操作ID・種類（`capability_id`）・要求引数・状態・結果本文をまとめます。本文が空でも、どの要求が失敗したかをたどれます。
+
 ### 2. Dot 独立ホスト経路（`dot-exchange`）
 
 Business 版 Dot 等から接続 PC サンドボックス経由で共有ディレクトリ（`DATA/dot-exchange/<sha256(bot|event)>/`）に置かれた `request.json` と `result-<opId>.json` を `--mode once` または `--mode watch`（`FileSystemWatcher` イベント駆動、`Error` 時自動再構築、保険の `--fallback-seconds`）で処理し、内部で `Outreach` へ委譲します。
@@ -96,6 +120,8 @@ Business 版 Dot 等から接続 PC サンドボックス経由で共有ディ�
 ### 3. 低レベル Host 経路
 
 個別検証・段階制御用に `accept` / `read-view` / `submit-decision` / `return-result` / `resume` / `recover-publication` / `record-delivery` / `judge` サブコマンドを提供します。外部書込み能力（`CapabilityEffect.Write`）は低レベル `RuntimeHost` では `capability_uninspected` で停止し、検査を伴う `Outreach` 経路のみで引き渡されます。
+
+読取代行が失敗・利用不可・不明なら、未実行の旧計画を失効させ、結果を含む同じ受付の `decision_required` に戻します。新しい判断で補完でき、旧計画の後続書込みや返信は引き渡しません。
 
 ## 事前ビルドと常駐ランチャー
 

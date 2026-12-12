@@ -7,6 +7,11 @@ sealed record GitResult(int Code, string Stdout, string Stderr);
 
 static class GitProcess
 {
+    // 本文の更新だけでは一覧の前提を失わないよう、直下の名前と種別だけを提示・照合する。
+    public static Task<GitResult> ListTreeAsync(string repository, string revision, string path) =>
+        RunAsync(repository, "-c", "core.quotePath=false", "ls-tree", "--format=%(objecttype)%x09%(path)",
+            revision + ":" + (path == "." ? "" : path));
+
     public static async Task<GitResult> RunAsync(string workingDirectory, params string[] args)
     {
         var start = new ProcessStartInfo("git")

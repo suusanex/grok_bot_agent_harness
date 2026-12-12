@@ -43,7 +43,7 @@ static class AgentAdapter
     }
 
     public static Task<AgentRun> LaunchGrokAsync(string workDirectory) =>
-        LaunchGrokAsync(workDirectory, false);
+        LaunchGrokAsync(workDirectory, null);
 
     private static ProcessStartInfo OpenClawStart(string workDirectory)
     {
@@ -93,9 +93,10 @@ static class AgentAdapter
         return text;
     }
 
-    public static async Task<AgentRun> LaunchOpenClawAsync(string workDirectory, string promptPath, string[] paths, string? model, int? timeoutSeconds)
+    public static async Task<AgentRun> LaunchOpenClawAsync(string workDirectory, string promptPath, string[] paths, string revision, string? model, int? timeoutSeconds,
+        Func<ProcessStartInfo, TimeSpan, Task<AgentRun>>? capture = null)
     {
-        var start = OpenClawStart(workDirectory);
+        var start = capture is null ? OpenClawStart(workDirectory) : new ProcessStartInfo();
         var round = Path.GetDirectoryName(promptPath)!;
         var workspace = Path.Combine(workDirectory, "workspace");
         var snapshot = new StringBuilder();
@@ -112,11 +113,17 @@ static class AgentAdapter
                 included[path] = Hashing.Sha256(text.Replace("\r\n", "\n"));
             }
             else
-                snapshot.AppendLine("本文は必要な範囲を git_read で取得する。");
+                snapshot.AppendLine("本文省略。");
         }
         File.WriteAllText(readSet, included.ToJsonString());
-        var message = $"業務ファイルの基準は {workDirectory} 。判断は指定の項目形式でこのGateway応答に返す。git_read の要求だけは単一のJSONで返す。ファイル作成はホストが行う。\n"
-            + File.ReadAllText(promptPath) + "\n以下はGit資料。一覧のパスをそのまま指定する。例：{\"git_read\":{\"path\":\"" + paths[0] + "\",\"offset\":0}}。offsetはUTF-16位置。\n" + snapshot;
+        var message = $"""
+            業務ファイルの基準は {workDirectory} 。判断は指定の項目形式でこのGateway応答に返す。判断ファイルはホストが作成する。
+            {File.ReadAllText(promptPath)}
+            以下は初期資料。任意の補助として、このリポジトリの判断時点 {revision} のディレクトリ一覧・ファイル本文を参照できる。
+            この補助を使う場合の応答例：{"""{"git_read":{"path":".","offset":0}}"""}。path はリポジトリ相対（ルートは .）、offset は UTF-16 位置（省略時0）。再読可。
+            一覧は通常は探索用。一覧の内容・網羅性自体が判断の前提なら git_read に "require_listing":true を含めると、直下の名前・種別を公開時に照合する。
+            {snapshot}
+            """;
         const int maxMessageBytes = 4 * 1024 * 1024;
         var agent = Environment.GetEnvironmentVariable("BOT_OPENCLAW_AGENT") ?? "daily-chat";
         var key = $"agent:{agent}:outreach-{Guid.NewGuid():N}";
@@ -135,7 +142,7 @@ static class AgentAdapter
             start.ArgumentList.Add(timeoutSeconds.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         var timer = Stopwatch.StartNew();
-        var requested = new HashSet<(string Path, int Offset)>();
+        var requests = 0;
         start.ArgumentList.Add("--message-file");
         start.ArgumentList.Add(gatewayPrompt);
         while (true)
@@ -143,56 +150,83 @@ static class AgentAdapter
             var bytes = Utf8.GetByteCount(message);
             if (bytes > maxMessageBytes)
                 return new AgentRun(-1, "", $"Gateway message requires {bytes} UTF-8 bytes (maximum {maxMessageBytes}).", false);
-            var messagePath = requested.Count == 0 ? gatewayPrompt : Path.Combine(round, $"gateway-read-{requested.Count}.md");
+            var messagePath = requests == 0 ? gatewayPrompt : Path.Combine(round, $"gateway-read-{requests}.md");
             start.ArgumentList[^1] = messagePath;
             File.WriteAllText(messagePath, message, Utf8);
             var remaining = timeoutSeconds.HasValue ? TimeSpan.FromSeconds(timeoutSeconds.Value) - timer.Elapsed : Timeout.InfiniteTimeSpan;
             if (timeoutSeconds.HasValue && remaining <= TimeSpan.Zero)
                 return new AgentRun(-1, "", "Gateway judgment budget expired; inspect " + key, true);
-            var run = await CaptureAsync(start, remaining);
+            var run = await (capture ?? CaptureAsync)(start, remaining);
             if (run.ExitCode != 0 || run.TimedOut) return run;
             var envelope = JsonHelp.ParseObject(run.Stdout);
             if (envelope["status"]?.ToString() != "ok" || envelope["result"]?["meta"]?["aborted"]?.GetValue<bool>() == true ||
                 envelope["result"]?["payloads"] is not JsonArray { Count: 1 } payloads ||
                 payloads[0]?["text"]?.GetValue<string>() is not string body)
                 return run;
-            JsonObject? read;
-            try { read = (JsonNode.Parse(body) as JsonObject)?["git_read"] as JsonObject; }
+            JsonObject? request;
+            try { request = JsonNode.Parse(body) as JsonObject; }
             catch (System.Text.Json.JsonException) { return run; }
-            if (read == null) return run;
-            var path = JsonHelp.RequiredString(read, "path");
-            if (requested.Count >= 256)
-                return new AgentRun(-1, run.Stdout, "Gateway judgment exceeded its 256 Git material reads", false);
-            if (!paths.Contains(path, StringComparer.Ordinal))
-                return new AgentRun(-1, run.Stdout, "Git material is outside the judgment's reference list: " + path, false);
-            if (read["offset"] is not JsonValue value ||
-                !value.TryGetValue<int>(out var offset) || offset < 0 || !requested.Add((path, offset)))
-                return new AgentRun(-1, run.Stdout, "Invalid or repeated Git material request", false);
-            _ = PathSafety.Combine(workspace, path);
-            var blob = await GitProcess.RunAsync(workspace, "cat-file", "blob", "HEAD:" + path);
-            if (blob.Code != 0)
+            if (request is not { Count: 1 } || (request["external_effect"] is not JsonObject && request["git_read"] is not JsonObject))
+                return run;
+            if (++requests > 256)
+                return new AgentRun(-1, run.Stdout, "Gateway judgment exceeded its request budget", false);
+            if (request["external_effect"] is JsonObject effect)
             {
-                message = $"Git資料 {path} はこの版に存在しないか本文を取得できない。既知の情報・他の資料から判断する。";
+                // 最終判断前の終了でも実行後の報告を残す。代行依頼や実行許可ではない。
+                File.AppendAllText(Path.Combine(round, "effects.jsonl"), effect.ToJsonString() + "\n", Utf8);
+                message = "外部効果の報告を記録した。既に行った操作を重ねず、同じ依頼の判断を続けてください。";
                 continue;
             }
-            var content = blob.Stdout;
-            if (offset > content.Length)
-                return new AgentRun(-1, run.Stdout, "Git material offset exceeds length", false);
-            int end = offset + Math.Min(32768, content.Length - offset);
-            if (end < content.Length && char.IsHighSurrogate(content[end - 1])) end--;
-            included[path] = Hashing.Sha256(content.Replace("\r\n", "\n"));
+            message = await GitMaterialAsync(workspace, revision, (JsonObject)request["git_read"]!, included);
             File.WriteAllText(readSet, included.ToJsonString());
-            message = $"Git資料 {path} offset={offset} next={end} length={content.Length}\n" + content[offset..end];
         }
     }
 
-    public static async Task<AgentRun> LaunchGrokAsync(string workDirectory, bool publicWeb, string? promptFile = null, int? maxTurns = null)
+    private static async Task<string> GitMaterialAsync(string workspace, string revision, JsonObject read, JsonObject included)
+    {
+        if (read["path"] is not JsonValue name || !name.TryGetValue<string>(out var path) || path.Contains('\0'))
+            return "Git資料: path にリポジトリ相対パスを指定できます。";
+        var offset = 0;
+        if (read["offset"] is not null &&
+            (read["offset"] is not JsonValue value || !value.TryGetValue<int>(out offset) || offset < 0))
+            return "Git資料: offset は0以上の整数です。";
+
+        // 作業ツリーや移動し得る HEAD を辿らず、固定したコミットのオブジェクトだけを解決する。
+        if (path != ".")
+        {
+            try { PathSafety.ValidateRelative(path); }
+            catch (RuntimeFailure) { return "Git資料: リポジトリ相対パスではありません。"; }
+        }
+        var spec = revision + ":" + (path == "." ? "" : path);
+        var type = await GitProcess.RunAsync(workspace, "cat-file", "-t", spec);
+        if (type.Code != 0) return $"Git資料 {path}: この版に存在しないか参照できません。";
+        var tree = type.Stdout.Trim() == "tree";
+        var requireListing = false;
+        if (read["require_listing"] is not null &&
+            (read["require_listing"] is not JsonValue flag || !flag.TryGetValue<bool>(out requireListing)))
+            return "Git資料: require_listing は真偽値です。";
+        if (requireListing && !tree) return $"Git資料 {path}: 一覧の対象はディレクトリです。";
+        var result = tree
+            ? await GitProcess.ListTreeAsync(workspace, revision, path)
+            : await GitProcess.RunAsync(workspace, "cat-file", "blob", spec);
+        if (result.Code != 0) return $"Git資料 {path}: 本文を取得できません。";
+        var content = result.Stdout;
+        if (offset > content.Length || (offset < content.Length && char.IsLowSurrogate(content[offset])))
+            return $"Git資料 {path}: offset が範囲外または文字の途中です。length={content.Length}";
+        var end = offset + Math.Min(32768, content.Length - offset);
+        if (end < content.Length && char.IsHighSurrogate(content[end - 1])) end--;
+        if (!tree) included[path] = Hashing.Sha256(content.Replace("\r\n", "\n"));
+        else if (requireListing) included[path] = "tree:" + Hashing.Sha256(content);
+        return $"Git資料 {path} offset={offset} next={end} length={content.Length}\n" + content[offset..end];
+    }
+
+    public static async Task<AgentRun> LaunchGrokAsync(string workDirectory, string? promptFile, int? maxTurns = null)
     {
         var promptPath = promptFile ?? Path.Combine(workDirectory, "prompt.md");
         var runtimeId = "bot-runtime-agent-" + Guid.NewGuid().ToString("N");
         var leaderSocket = Path.Combine(Path.GetTempPath(), runtimeId + ".sock");
         var debugFile = Path.Combine(Path.GetTempPath(), runtimeId + ".log");
-        var start = GrokStartInfo(workDirectory, publicWeb, promptPath, leaderSocket, debugFile, maxTurns);
+        var start = GrokStartInfo(workDirectory, promptPath, leaderSocket, debugFile, maxTurns);
         var run = await CaptureAsync(start, LaunchTimeout);
         TryDelete(leaderSocket);
         TryDelete(debugFile);
@@ -201,7 +235,7 @@ static class AgentAdapter
         return run;
     }
 
-    internal static ProcessStartInfo GrokStartInfo(string workDirectory, bool publicWeb, string promptPath,
+    internal static ProcessStartInfo GrokStartInfo(string workDirectory, string promptPath,
         string leaderSocket, string debugFile, int? maxTurns = null)
     {
         var start = new ProcessStartInfo("grok")
@@ -220,11 +254,6 @@ static class AgentAdapter
             "--verbatim",
             "-m", "grok-4.7",
             "--reasoning-effort", "medium",
-            "--tools", publicWeb ? "write,read_file,web_search,web_fetch" : "write,read_file",
-            "--disallowed-tools", "run_terminal_cmd,run_terminal_command,task,spawn_subagent,CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources,image_gen,image_edit,GenerateImage,GenerateVideo" + (publicWeb ? "" : ",web_search,web_fetch"),
-            "--no-subagents",
-            "--no-plan",
-            "--permission-mode", "bypassPermissions",
             "--output-format", "streaming-json",
             "--session-id", Guid.NewGuid().ToString("D"),
             "--leader-socket", leaderSocket,
@@ -237,7 +266,6 @@ static class AgentAdapter
             start.ArgumentList.Add("--max-turns");
             start.ArgumentList.Add(turns.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
-        start.Environment["GROK_MEMORY"] = "0";
         return start;
     }
 
@@ -263,6 +291,8 @@ static class AgentAdapter
             var operation = intake.Operations.FirstOrDefault(item => item.OperationId == operationId);
             if (operation?.ResultBody is null) continue;
             evidence.Append("operation: ").AppendLine(operationId);
+            evidence.Append("capability_id: ").AppendLine(operation.CapabilityId);
+            evidence.Append("arguments: ").AppendLine(operation.Arguments.ToJsonString());
             evidence.Append("status: ").AppendLine(operation.ResultStatus);
             evidence.AppendLine(operation.ResultBody);
         }
@@ -278,6 +308,13 @@ static class AgentAdapter
         return work;
     }
 
+    internal const string TaskBoundary = """
+        本人が指定した対象・取得元・保存先・保存禁止などの条件を守る。調査・判断の手段、情報源、順序、深さ、再読や試行はあなたが決める。
+        初期資料と代行操作は選択肢であり、あなたの環境のツールや権限を限定しない。代行のために他の方法を試す必要はない。
+        未取得は候補ゼロ・未達・無関心の証拠ではない。代行操作の実結果と自身で得た根拠を区別し、反映や送達を未確認のまま成功としない。
+        この受付の返信と記憶差分の公開はRuntimeが担当する。外部への効果は対象ごとに一度。実施済み・成否不明の操作は再実行も再依頼もせず、結果と根拠を理由に残す。
+        """;
+
     public static string DecisionPrompt(BotCatalog catalog, BotDefinition bot)
     {
         var resources = catalog.Readable(bot);
@@ -285,9 +322,6 @@ static class AgentAdapter
         var resourceIds = string.Join(" か ", resources.Select(r => r.ResourceId));
         var capabilityIds = string.Join("、", bot.AllowedCapabilities());
         var readCapability = bot.Capabilities.FirstOrDefault(c => BotCatalog.AllowsRegisteredFetch(bot, c));
-        var fetchGuidance = readCapability is null
-            ? "許可能力にある操作だけを使い、不要な取得委譲はしない。"
-            : $"固有の取得が必要なら operations へ {readCapability} を入れる。";
         var argumentRules = bot.Capabilities.Select(cap => cap switch
         {
             "notion-fetch" => "notion-fetch には target が要る。",
@@ -304,7 +338,8 @@ static class AgentAdapter
             _ => """{"decision_request_id":"dr_0000000000000000","context_revision":"request.jsonの値","reason":"理由","facts":[],"memory_updates":[],"operations":[{"local_key":"reply","capability_id":"native-reply","arguments":{"body":"案内本文"}}],"continuation":"complete"}"""
         };
         return $"""
-            このディレクトリの中だけを読み、decision.json をこのディレクトリへ書いて終了する。Webの検索や取得はしない。{fetchGuidance}実行はRuntimeが行う。
+            role.md の役割で intake.txt の依頼を達成し、このディレクトリに decision.json を返す。
+            {TaskBoundary}
 
             role.md が役割、{memoryFiles} が記憶、intake.txt が依頼、results.md が既存の結果、request.json が今回の判断要求である。
 
@@ -315,7 +350,7 @@ static class AgentAdapter
             operations の各要素は local_key、capability_id、arguments を持つ。arguments は、引数が無くても空オブジェクトにする。capability_id は {capabilityIds} のいずれかにする。{string.Join("", argumentRules)}
             continuation は complete か judge にする。後で判断を続けるなら、返信を置かず先に操作を置き、continuation を judge にする。
 
-            最小例:
+            代行を選んだ場合の形式例:
             {minimalExample}
 
             操作が無いときは "operations": [] にする。記憶を変えないときは "memory_updates": [] にする。

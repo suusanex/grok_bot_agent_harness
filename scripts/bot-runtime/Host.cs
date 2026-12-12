@@ -172,7 +172,15 @@ sealed class RuntimeHost
             operation.State = "result_recorded";
             var evidenceId = "result-" + operationId;
             if (!state.EvidenceRefs.Contains(evidenceId)) state.EvidenceRefs.Add(evidenceId);
-            if (status == "succeeded" && state.NextIndex >= state.Operations.Count && state.Continuation == "judge")
+            if (status != "succeeded" && BotCatalog.GetCapability(operation.CapabilityId).Effect == CapabilityEffect.Read)
+            {
+                // 未取得を前提に古い計画の後続操作を実行せず、同じ受付の実結果から判断し直す。
+                foreach (var pending in state.Operations.Skip(state.NextIndex)) pending.State = "superseded";
+                state.NextIndex = state.Operations.Count;
+                state.HandedOffOperationId = null;
+                await CreateDecisionRequestAsync(state, catalog.GetBot(state.BotId));
+            }
+            else if (status == "succeeded" && state.NextIndex >= state.Operations.Count && state.Continuation == "judge")
                 await CreateDecisionRequestAsync(state, catalog.GetBot(state.BotId));
             Save(state);
             var published = await PublishPreparedAsync(state, "result-" + operationId, resultHash);
@@ -538,6 +546,7 @@ sealed class RuntimeHost
     {
         var current = state.Operations.LastOrDefault(item => item.State == "result_recorded");
         if (current is null) throw new RuntimeFailure("result_missing", "Result publication has no recorded result.");
+        if (state.Progress == "needs_decision") return;
         if (current.ResultStatus != "succeeded")
         {
             state.Progress = "blocked";
@@ -545,7 +554,6 @@ sealed class RuntimeHost
             state.HandedOffOperationId = null;
             return;
         }
-        if (state.Progress == "needs_decision") return;
         if (state.NextIndex >= state.Operations.Count)
         {
             state.Progress = "completed";

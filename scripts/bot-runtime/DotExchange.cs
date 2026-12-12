@@ -474,6 +474,7 @@ static class DotExchange
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
                     return DirectoryOutcome.Processed;
 
+                case "duplicate_limit":
                 case "agent_failed":
                 case "decision_missing":
                 case "decision_invalid":
