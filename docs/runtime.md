@@ -50,6 +50,12 @@
 - `bots[].capability_descriptions`（任意）: 指定した能力の `PromptDescription` を Bot 固有文言へ上書きできます（キーは `bots[].capabilities` の部分集合に限定）。
 - `bots[].peer_bots`（任意）: `outreach == true` の通知・受領確認時に、共有する配信履歴（`bots/<peer>/history.md`、`outreach-attempts.jsonl`）の前提ハッシュ照合対象に加えます。
 
+## 判断入力と任意のGit参照
+
+カタログの参照資料は初期情報です。Gateway では任意の応答 `{"git_read":{"path":".","offset":0}}` で判断時のコミットを探索できます。ルートは `.`、下位のディレクトリやファイルはリポジトリ相対パス。返却は一覧または本文で、offset は UTF-16 位置（省略時0）、next は続きの位置。再読可。取得不能や位置不正は同じセッションに理由を返します。1判断256要求、個別メッセージ4 MiBの上限、本文の公開前提ハッシュ検証は維持します。別の手段にこの契約は適用しません。
+
+Grok CLI のツール・権限・計画機能などは実行環境の設定に従います。実行前にその環境でタスクに必要な権限と非対話実行が成立することを確認してください。Runtime は権限の上書きをしません。
+
 ## 実行入口と状態遷移
 
 ### 1. Outreach 経路（`start` / `result` / `publish`）
@@ -96,6 +102,8 @@ Business 版 Dot 等から接続 PC サンドボックス経由で共有ディ�
 ### 3. 低レベル Host 経路
 
 個別検証・段階制御用に `accept` / `read-view` / `submit-decision` / `return-result` / `resume` / `recover-publication` / `record-delivery` / `judge` サブコマンドを提供します。外部書込み能力（`CapabilityEffect.Write`）は低レベル `RuntimeHost` では `capability_uninspected` で停止し、検査を伴う `Outreach` 経路のみで引き渡されます。
+
+読取代行が失敗・利用不可・不明なら、未実行の旧計画を失効させ、結果を含む同じ受付の `decision_required` に戻します。新しい判断で補完でき、旧計画の後続書込みや返信は引き渡しません。
 
 ## 事前ビルドと常駐ランチャー
 

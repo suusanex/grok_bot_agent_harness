@@ -17,7 +17,7 @@
       "include_reply_to": false,
       "execute_header_note": "",
       "capability_bullets": [
-        "・notion-fetch は判断担当自身の接続で読めない場合に、対象ページ（https://www.notion.so/example-workspace/00000000000000000000000000000000）の指定範囲を読み取る。",
+        "・notion-fetch は対象ページ（https://www.notion.so/example-workspace/00000000000000000000000000000000）の指定範囲を読み取る。",
         "・notion-question は同ページの指定質問先へ本人向けの確認質問を登録する。"
       ],
       "chat_suppress_zero_notice": false

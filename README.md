@@ -49,7 +49,7 @@ Bot-specific definitions, roles, memory, and operational history stay in your pr
 ## Key Features
 
 - **Git-backed state and memory persistence**: Tracks raw intake payloads, agent decisions, memory file diffs, operation results, and delivery records as Git commits, with conflict detection (`premise_changed`) and idempotent re-publication (`publish` / `recover-publication`).
-- **Agent-led investigation and reasoning**: The backend LLM handles research and evaluation using its own tools, Git history, and public sources—delegating only caller-authenticated reads, external writes, and user replies (`notion-fetch`, `x-fetch`, `notion-question`, `notion-append`, `hatena-save`, `native-reply`) back to the caller bot.
+- **Agent-led investigation and reasoning**: The backend chooses sources, tools and attempts under its own permissions. The catalog defines operations the caller can perform, not an allowlist for the agent.
 - **Separation via external catalog (`bots/catalog.json`)**: Declare per-bot subsets of the 6 built-in capabilities, memory resources, reference files, and capability description overrides without modifying the shared runtime.
 - **Two integration paths**:
   - **Outreach path (`start` / `result` / `publish`)**: Standard CLI flow via Grok CLI / Grok Build or OpenClaw Gateway.
