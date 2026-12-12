@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 
 namespace BotRuntime;
 
-// 利用側カタログで宣言したBot・記憶資源と、共通Runtime固定の5能力を組み合わせて許可境界を強制する。
+// 利用側カタログで宣言したBot・記憶資源と、共通Runtimeの組み込み能力を組み合わせて許可境界を強制する。
 sealed class BotCatalog
 {
     internal const string ContractVersion = "issue23-runtime-1";
@@ -15,6 +15,8 @@ sealed class BotCatalog
             "起動元Grok BotのX接続による読取専用操作。arguments.kind に \"search\"（Xの投稿検索）・\"bookmarks\"（本人のXブックマーク読取）・\"likes\"（本人のXいいね読取）のいずれかを必須指定し、\"search\" では arguments.query（クエリ・期間・対象アカウント等）、\"bookmarks\"・\"likes\" では arguments.range（件数・期間等の取得範囲）を必須指定する。公開投稿検索も、その受付で必要な対象・範囲を判断担当自身の検索・取得手段（x_searchや公開Web等）で取得できるなら自分で調べ、重複依頼しない。自身の手段では不足する公開投稿検索範囲や本人認証が必要なブックマーク・いいね読取をGrok側で補える場合（または本人が取得元を明示指定した場合）にのみ使う。結果は取得元・範囲・投稿本文・URL・発信者・日時（または利用不能）として返る。"),
         new("notion-question", CapabilityEffect.Write, [],
             "起動元BotのNotion接続による既存質問先への本人向け質問の登録・更新。読取の代用にはせず、既存条件下で arguments に target（対象）と question（質問文）を明示する。"),
+        new("notion-append", CapabilityEffect.Write, ["body"],
+            "チャットで得た共有可能な記録を起動元Botが指定済みのNotion記録先に追記する。arguments は body（追記する本文）のみ。保存先変更、既存記録の変更・削除は不可。"),
         new("hatena-save", CapabilityEffect.Write, ["url"],
             "起動元Botのはてなブックマーク連携による記事保存。本人が明示的に興味を示し、保存禁止の指定がない対象記事に限り arguments.url を指定する。既存登録はスキップし、導入済みの公開・タグ設定に従って保存する。"),
         new("native-reply", CapabilityEffect.Reply, ["body"],
@@ -58,6 +60,9 @@ sealed class BotCatalog
             if (!HasText(name))
                 throw new RuntimeFailure("argument_required", "Missing argument: " + capability.CapabilityId + "." + name);
         }
+
+        if (capability.CapabilityId == "notion-append" && arguments.Count != 1)
+            throw new RuntimeFailure("argument_required", "Only body is allowed for notion-append.");
 
         if (capability.CapabilityId == "x-fetch")
         {
@@ -324,7 +329,12 @@ sealed record BotDefinition(
     IReadOnlyDictionary<string, string> CapabilityDescriptions,
     string[] PeerBots,
     string[] ReferenceFiles,
-    ReferenceDirectory[] ReferenceDirectories);
+    ReferenceDirectory[] ReferenceDirectories)
+{
+    // 追記先を固定した操作は、本人チャットを識別できるOutreachのときだけ提示・受理する。
+    public string[] AllowedCapabilities(string? trigger = null) =>
+        trigger == "chat" ? Capabilities : Capabilities.Where(id => id != "notion-append").ToArray();
+}
 
 sealed record ResourceDefinition(string ResourceId, string RelativePath, string[] Writers, bool MergeChatUpdates = false);
 

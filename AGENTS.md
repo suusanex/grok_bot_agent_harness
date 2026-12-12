@@ -12,7 +12,7 @@
 ## 調査と操作の責務
 
 - バックエンド LLM を調査・探索・既知照合・判断の主体とする。
-- 登録能力（`notion-fetch`、`x-fetch`、`notion-question`、`hatena-save`、`native-reply`）は起動元 Bot 固有の接続や本人向け書込み・通知を担う権限境界であり、毎回必ず呼ぶ必須工程ではない。詳細契約は [docs/runtime.md](docs/runtime.md) および [docs/tool-contracts.md](docs/tool-contracts.md) を参照する。
+- 登録能力（`notion-fetch`、`x-fetch`、`notion-question`、`notion-append`、`hatena-save`、`native-reply`）は起動元 Bot 固有の接続や本人向け書込み・通知を担う権限境界であり、毎回必ず呼ぶ必須工程ではない。詳細契約は [docs/runtime.md](docs/runtime.md) および [docs/tool-contracts.md](docs/tool-contracts.md) を参照する。
 
 ## 公開リポジトリ衛生規則
 

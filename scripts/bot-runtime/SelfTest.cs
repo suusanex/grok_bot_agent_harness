@@ -1342,6 +1342,27 @@ static class RuntimeSelfTest
             """{"outcome":"operation","reason":"質問","operation":{"capability_id":"notion-question","arguments":{"target":"進捗"}}}"""));
         Expect(grokQuestionErr.Code == "decision" && (await Start("unused"))["status"]?.ToString() == "decision_invalid",
             "Grok backend accepted incomplete notion-question or did not persist decision_invalid");
+
+        // カタログと受付の両方で許可され、本文だけを渡す場合に限り追記できる。
+        const string append = """{"outcome":"operation","reason":"記録","operation":{"capability_id":"notion-append","arguments":{"body":"記録例"}}}""";
+        flags["trigger"] = "chat";
+        flags["bot"] = "x-post-watcher";
+        flags["event"] = "append-unregistered";
+        Expect((await ThrowsAsync(() => Start(append))).Code == "capability", "unregistered append accepted");
+        flags["bot"] = "digest-advisor";
+        flags["trigger"] = "routine";
+        flags["event"] = "append-routine";
+        Expect((await ThrowsAsync(() => Start(append))).Code == "capability", "routine append accepted");
+        flags["trigger"] = "chat";
+        flags["event"] = "append-target";
+        Expect((await ThrowsAsync(() => Start(append.Replace("\"記録例\"", "\"記録例\",\"target\":\"other\"")))).Code == "argument_required",
+            "append target override accepted");
+        flags["event"] = "append-empty";
+        Expect((await ThrowsAsync(() => Start(append.Replace("記録例", " ")))).Code == "argument_required", "empty append accepted");
+        flags["event"] = "append-chat";
+        var handoff = await Start(append);
+        Expect(handoff["status"]?.ToString() == "execute" && handoff["operation"]?["arguments"]?["body"]?.ToString() == "記録例",
+            "chat append missing");
     }
 
     private sealed class Fixture : IAsyncDisposable
@@ -1443,7 +1464,7 @@ static class RuntimeSelfTest
                   "outreach": true,
                   "allow_dot_exchange": true,
                   "resources": ["shared-profile", "digest-state"],
-                  "capabilities": ["hatena-save", "native-reply"],
+                  "capabilities": ["hatena-save", "notion-append", "native-reply"],
                   "capability_descriptions": {
                     "hatena-save": "起動元Botのはてなブックマーク連携による記事保存。タグ「demo-digest」で保存する。"
                   },
