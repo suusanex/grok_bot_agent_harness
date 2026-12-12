@@ -261,7 +261,17 @@ static class RuntimeSelfTest
         var held = await fx.ResultAsync(unavailable.IntakeId, unavailable.Action, "unavailable", "");
         Expect(Code(held) == "decision_required", "unavailable read did not return to judgment");
         Expect(fx.Load(unavailable.IntakeId).Operations[1].State == "superseded", "stale write survived failed read");
-        var alternative = await fx.Host.SubmitDecisionAsync(unavailable.IntakeId, Decision(held, "complete", []));
+        var role = Path.Combine(fx.Root, "rejudge-role.md");
+        File.WriteAllText(role, "role");
+        var alternative = await AgentAdapter.JudgeAsync(fx.Host, fx.DataRoot, unavailable.IntakeId, null, role, work =>
+        {
+            var evidence = File.ReadAllText(Path.Combine(work, "results.md"));
+            Expect(evidence.Contains("capability_id: notion-fetch") && evidence.Contains("status: unavailable") &&
+                evidence.Contains("arguments: " + NotionFetchArgs().ToJsonString()), "missing failed read context");
+            var bound = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(work, "request.json")));
+            File.WriteAllText(Path.Combine(work, "decision.json"), Decision(bound, "complete", []));
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
         Expect(alternative["kind"]?.ToString() == "finished", "alternative evidence could not finish the task");
         var unknown = await fx.DriveToExecuteAsync("x-post-watcher", "unknown", "unk-1",
             ("fetch", "x-fetch", XFetchArgs()),
@@ -1405,6 +1415,76 @@ static class RuntimeSelfTest
         var handoff = await Start(append);
         Expect(handoff["status"]?.ToString() == "execute" && handoff["operation"]?["arguments"]?["body"]?.ToString() == "記録例",
             "chat append missing");
+
+        // 不明の追記を再依頼しても新しい操作として渡さず、独立した保存に進める。
+        const string save = """{"outcome":"operation","reason":"別記事","operation":{"capability_id":"hatena-save","arguments":{"url":"https://example.org/b"}}}""";
+        flags["result-file"] = Path.Combine(fx.Root, "effect-result.json");
+        void Receipt(JsonObject action, string status) => File.WriteAllText(flags["result-file"],
+            new JsonObject { ["operation_id"] = action["operation_id"]!.DeepClone(), ["status"] = status }.ToJsonString());
+        Receipt(handoff, "unknown");
+        var turns = 0;
+        var independent = await Outreach.RunAsync("result", flags, round =>
+        {
+            var prompt = File.ReadAllText(Path.Combine(round, "prompt.md"));
+            if (++turns == 2)
+                Expect(prompt.Contains("未引渡し") && prompt.Contains("unknown") && prompt.Contains(Str(handoff, "operation_id")),
+                    "missing original unknown result");
+            File.WriteAllText(Path.Combine(round, "decision.json"), turns == 1 ? append : save);
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(turns == 2 && Str(independent, "operation_id").EndsWith("-3") &&
+            independent["operation"]?["capability_id"]?.ToString() == "hatena-save", "duplicate append dispatched");
+        Expect((await Start(append))["status"]?.ToString() == "waiting", "restart repeated a handoff");
+        Receipt(independent, "succeeded");
+        turns = 0;
+        var finish = await Outreach.RunAsync("result", flags, round =>
+        {
+            File.WriteAllText(Path.Combine(round, "decision.json"), ++turns == 1 ? save : "outcome: updated\nreason: 既存結果");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(turns == 2 && Str(finish, "status") == "finished", "successful save repeated");
+
+        // エージェント自身の追記 → 独立した保存代行 → 新しい判断で追記の重複を検出。
+        flags["event"] = "agent-effect";
+        var reported = JsonHelp.ParseObject(save);
+        reported["external_effects"] = JsonNode.Parse("""[{"kind":"notion-append","arguments":{"body":"記録例"},"status":"succeeded","evidence":"verified-01"}]""");
+        var other = await Start(reported.ToJsonString());
+        Receipt(other, "succeeded");
+        turns = 0;
+        var reportedEnd = await Outreach.RunAsync("result", flags, round =>
+        {
+            Expect(File.ReadAllText(Path.Combine(round, "prompt.md")).Contains("verified-01"), "agent effect lost");
+            File.WriteAllText(Path.Combine(round, "decision.json"), ++turns == 1 ? append : "outcome: updated\nreason: 追記済み");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        Expect(turns == 2 && Str(reportedEnd, "status") == "finished", "agent effect repeated");
+
+        // Gateway が実行後の報告を返し、最終判断前に停止しても記録を残し、自動再実行しない。
+        flags["event"] = "agent-checkpoint";
+        flags["backend"] = "openclaw";
+        turns = 0;
+        var journal = "";
+        var interruptedEffect = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
+        {
+            journal = Path.Combine(round, "effects.jsonl");
+            return AgentAdapter.LaunchOpenClawAsync(Path.GetDirectoryName(round)!, Path.Combine(round, "prompt.md"),
+                [profilePath], File.ReadAllText(Path.Combine(round, "revision.txt")), null, null, (_, _) =>
+                {
+                    if (++turns == 1)
+                    {
+                        var body = new JsonObject { ["external_effect"] = reported["external_effects"]![0]!.DeepClone() };
+                        var envelope = new JsonObject { ["status"] = "ok", ["result"] = new JsonObject
+                            { ["payloads"] = new JsonArray(new JsonObject { ["text"] = body.ToJsonString() }) } };
+                        return Task.FromResult(new AgentRun(0, envelope.ToJsonString(), "", false));
+                    }
+                    Expect(File.Exists(journal), "continued before recording the effect");
+                    return Task.FromResult(new AgentRun(-1, "", "interrupted", false));
+                });
+        }));
+        Expect(interruptedEffect.Code == "agent_failed" && turns == 2 &&
+            (await Start("unused"))["status"]?.ToString() == "agent_failed" &&
+            JsonHelp.ParseObject(File.ReadLines(journal).Single())["evidence"]?.ToString() == "verified-01",
+            "interrupted checkpoint lost or replayed");
     }
 
     private sealed class Fixture : IAsyncDisposable

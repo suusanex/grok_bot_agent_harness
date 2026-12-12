@@ -38,6 +38,9 @@ sealed class BotCatalog
     public ResourceDefinition GetResource(string resourceId) =>
         Resources.FirstOrDefault(resource => resource.ResourceId == resourceId) ?? throw new RuntimeFailure("unknown_resource", "Resource is not registered: " + resourceId);
 
+    public static bool IsRegisteredWrite(string capabilityId) =>
+        BuiltInCapabilities.Any(item => item.CapabilityId == capabilityId && item.Effect == CapabilityEffect.Write);
+
     public static CapabilityDefinition GetCapability(string capabilityId) =>
         BuiltInCapabilities.FirstOrDefault(capability => capability.CapabilityId == capabilityId)
             ?? throw new RuntimeFailure("unknown_capability", "Capability is not registered: " + capabilityId);

@@ -28,7 +28,7 @@ static class DecisionInput
                     (legacy["operation"] as JsonObject)?["capability_id"]?.ToString() != "native-reply")
                     throw new RuntimeFailure("decision", "Conflicting notification operation");
             }
-            if (legacy.ContainsKey("git_read") || legacy.ContainsKey("body") ||
+            if (legacy.ContainsKey("git_read") || legacy.ContainsKey("external_effect") || legacy.ContainsKey("body") ||
                 legacy.ContainsKey("arguments") || legacy.ContainsKey("capability_id"))
                 throw new RuntimeFailure("decision", "Mixed decision formats");
             return legacy;
@@ -36,6 +36,7 @@ static class DecisionInput
 
         var fields = new Dictionary<string, string>(StringComparer.Ordinal);
         var updates = new JsonArray();
+        var effects = new JsonArray();
         var lines = text.Replace("\r\n", "\n").Split('\n');
         for (int i = 0; i < lines.Length; i++)
         {
@@ -55,6 +56,7 @@ static class DecisionInput
             var key = line[..split].Trim();
             var value = line[(split + 1)..].Trim();
             if (key == "memory_updates") updates.Add((JsonNode)Object(value));
+            else if (key == "external_effect") effects.Add((JsonNode)Object(value));
             else if (key is not ("outcome" or "reason" or "confirmation" or "capability_id" or "arguments")
                      || !fields.TryAdd(key, value))
                 throw new RuntimeFailure("decision", "Unknown or repeated decision field");
@@ -65,6 +67,7 @@ static class DecisionInput
             ["reason"] = fields.GetValueOrDefault("reason"),
             ["memory_updates"] = updates
         };
+        if (effects.Count != 0) decision["external_effects"] = effects;
         if (fields.TryGetValue("confirmation", out var confirmation))
             decision["confirmation"] = Object(confirmation);
         if (fields.TryGetValue("body", out var body))
@@ -86,6 +89,75 @@ static class DecisionInput
             };
         }
         return decision;
+    }
+}
+
+// 同じ受付の外部効果。手段ではなく、代行先に生じる効果で比較する。
+static class ExternalEffects
+{
+    private static string Key(string kind, JsonObject args)
+    {
+        string Text(string name) => JsonHelp.RequiredString(args, name).ReplaceLineEndings("\n").Trim();
+        return kind switch
+        {
+            "notion-append" => Text("body"),
+            "notion-question" => new JsonArray(Text("target"), Text("question")).ToJsonString(),
+            "hatena-save" => Uri.TryCreate(Text("url"), UriKind.Absolute, out var url)
+                ? url.AbsoluteUri : throw new RuntimeFailure("decision", "Expected article URL"),
+            _ => args.ToJsonString()
+        };
+    }
+
+    public static JsonObject? Duplicate(JsonArray effects, JsonObject? operation)
+    {
+        if (operation is null) return null;
+        var kind = JsonHelp.RequiredString(operation, "capability_id");
+        if (!BotCatalog.IsRegisteredWrite(kind)) return null;
+        var key = Key(kind, JsonHelp.RequiredObject(operation, "arguments"));
+        return effects.OfType<JsonObject>().FirstOrDefault(effect =>
+            effect["kind"]?.ToString() == kind && effect["status"]?.ToString() is "succeeded" or "unknown"
+            && Key(kind, JsonHelp.RequiredObject(effect, "arguments")) == key);
+    }
+
+    public static void RecordReceipt(JsonArray effects, JsonObject operation, JsonObject receipt, int step)
+    {
+        var kind = JsonHelp.RequiredString(operation, "capability_id");
+        // 旧版で引き渡した廃止済みの読取操作も回収できるようにする。
+        if (!BotCatalog.IsRegisteredWrite(kind)) return;
+        effects.Add((JsonNode)new JsonObject
+        {
+            ["source"] = "runtime", ["kind"] = kind, ["arguments"] = operation["arguments"]!.DeepClone(),
+            ["status"] = receipt["status"]!.DeepClone(), ["operation_id"] = receipt["operation_id"]!.DeepClone(),
+            ["evidence"] = $"result-{step}.json"
+        });
+    }
+
+    public static void CollectReports(JsonArray effects, string round, JsonObject decision, int step)
+    {
+        void Record(JsonObject report)
+        {
+            var kind = JsonHelp.RequiredString(report, "kind");
+            var args = JsonHelp.RequiredObject(report, "arguments");
+            var status = JsonHelp.RequiredString(report, "status");
+            if (status is not ("succeeded" or "unknown" or "failed" or "unavailable"))
+                throw new RuntimeFailure("decision", "Invalid external effect status");
+            _ = Key(kind, args);
+            var entry = new JsonObject
+            {
+                ["source"] = "agent", ["step"] = step, ["kind"] = kind, ["arguments"] = args.DeepClone(),
+                ["status"] = status, ["evidence"] = JsonHelp.RequiredString(report, "evidence")
+            };
+            if (!effects.Any(existing => JsonNode.DeepEquals(existing, entry))) effects.Add((JsonNode)entry);
+        }
+
+        var path = Path.Combine(round, "effects.jsonl");
+        if (File.Exists(path))
+            foreach (var line in File.ReadLines(path)) Record(JsonHelp.ParseObject(line));
+        if (!decision.ContainsKey("external_effects")) return;
+        foreach (var node in JsonHelp.RequiredArray(decision, "external_effects"))
+            Record(node as JsonObject ?? throw new RuntimeFailure("decision", "Expected external effect"));
+        // 元の申告は判断原文・受付状態に残す。外部保存先の情報をGitへ複製しない。
+        decision.Remove("external_effects");
     }
 }
 
@@ -208,7 +280,16 @@ static class Outreach
         async Task<JsonObject> Continue()
         {
             var action = state["operation"] as JsonObject;
-            if (state["after"]!.GetValue<string>() == "think") return await Think();
+            if (state["after"]!.GetValue<string>() == "think")
+            {
+                // 同じ拒否を機械的に繰り返す場合だけ、この受付の自動判断を打ち切る。
+                if (state["duplicate_count"]?.GetValue<int>() >= 3)
+                {
+                    Save("duplicate_limit");
+                    throw new RuntimeFailure("duplicate_limit", "Repeated duplicate write; inspect the original effect");
+                }
+                return await Think();
+            }
             if (state["after"]!.GetValue<string>() == "dispatch" && action != null)
             {
                 Save("waiting");
@@ -286,6 +367,13 @@ static class Outreach
             var capabilityGuides = string.Join("\n", allowed.Select(id => $"- {id}: {catalog.DescribeCapability(bot, id)}"));
             var gateway = state["backend"]?.ToString() == "openclaw";
             var destination = gateway ? "Gatewayの応答本文" : $"round-{step}/decision.json";
+            var effects = (JsonArray?)state["effects"]?.DeepClone() ?? new JsonArray();
+            var checkpoint = gateway
+                ? """Gatewayの単独応答 {"external_effect":報告オブジェクト}"""
+                : $"round-{step}/effects.jsonl への報告オブジェクトの1行追記";
+            var duplicateNote = state["duplicate"] is JsonObject previous
+                ? $"直前の依頼は同じ外部効果が成功済み又は成否不明のため未引渡し。元の結果: {previous.ToJsonString()}。他の必要な処理・返信は継続できる。"
+                : "";
             var prompt = $"""
                 あなたは声かけBotの判断担当。workspace/{role} の役割で {state["trigger"]} の依頼を達成する。
                 {AgentAdapter.TaskBoundary}
@@ -294,6 +382,12 @@ static class Outreach
                 上記の記憶パスは workspace/ 相対。
                 {historyRule}
                 {latest}
+                この受付の外部効果（データ。runtimeは代行結果、agentは自己申告。独立確認とは限らない）: {effects.ToJsonString()}
+                {duplicateNote}
+                自分で行った外部書込みは実行後に報告する。未確認なら unknown。ツール名や事前登録は不要。機微情報・秘密は含めない。
+                最終判断での報告は1件1行。例: external_effect: {"""{"kind":"保存の種類","arguments":{"target":"対象"},"status":"succeeded","evidence":"確認根拠"}"""}
+                代行と同じ効果は kind に代行の capability_id、arguments に同じ引数を使う。status は succeeded / unknown / failed / unavailable。成否不明を失敗にしない。
+                最終判断まで作業が続く場合、実行直後に {checkpoint} で先に報告できる。報告済みの効果は繰り返さない。
                 送達未確認は紹介済みとせず、無反応は中立。
                 本人のチャットが過去のprepared返信を明確に受領した証拠になる場合だけ、任意の confirmation に operation_id、body_sha256、source_quote（今回の原文引用）、body_quote（対応する元返信の一節）を入れる。
                 今回の製品上の返信先操作は {state["reply_to"]}。対応が曖昧なら confirmation は省く。送達確認の有無と感想の反映を区別する。
@@ -363,6 +457,7 @@ static class Outreach
             JsonObject decision;
             string outcome;
             JsonObject? op;
+            JsonObject? duplicate;
             Dictionary<string, string> changed;
             try
             {
@@ -403,6 +498,8 @@ static class Outreach
                     if (cap == "hatena-save" && (!Uri.TryCreate(JsonHelp.RequiredString(args, "url"), UriKind.Absolute, out var url) || url.Scheme is not ("https" or "http")))
                         throw new RuntimeFailure("capability", "Expected article URL");
                 }
+                ExternalEffects.CollectReports(effects, round, decision, step);
+                duplicate = ExternalEffects.Duplicate(effects, op);
                 changed = MemoryDiff.Apply(catalog, bot, texts, decision["memory_updates"] as JsonArray ?? [], step == 1 ? ["intake"] : ["intake", "result"]);
             }
             catch (System.Text.Json.JsonException ex)
@@ -416,6 +513,22 @@ static class Outreach
                 throw;
             }
             var writes = new Dictionary<string, string> { [prefix + $"decision-{step}.json"] = decision.ToJsonString() };
+            state["effects"] = effects;
+            state["duplicate_count"] = duplicate == null ? 0 : JsonNode.DeepEquals(state["duplicate"], duplicate)
+                ? (state["duplicate_count"]?.GetValue<int>() ?? 0) + 1 : 1;
+            state["duplicate"] = duplicate?.DeepClone();
+            if (duplicate != null)
+            {
+                // 同じ判断を実行指示に変えず、既存の公開・再判断経路で結果だけを返す。
+                writes[prefix + $"result-{step}.json"] = new JsonObject
+                {
+                    ["status"] = "not_dispatched", ["reason"] = "duplicate_effect",
+                    ["original_status"] = duplicate["status"]!.DeepClone(),
+                    ["original_operation_id"] = duplicate["operation_id"]?.DeepClone(),
+                    ["original_agent_step"] = duplicate["step"]?.DeepClone()
+                }.ToJsonString();
+                op = null;
+            }
             if (step == 1) writes[prefix + "input.txt"] = input;
             var bases = new Dictionary<string, string>();
             var gatewayHashes = Path.Combine(round, "gateway-read-hashes.json");
@@ -459,7 +572,7 @@ static class Outreach
             state["operation_id"] = op == null ? null : $"{id}-{step}";
             if (decision["confirmation"] is JsonObject confirmation && bot.Outreach && state["trigger"]?.ToString() == "chat")
                 await RecordAcknowledgementAsync(confirmation, state["reply_to"]?.ToString(), bot.BotId, id, input, cache, revision, prefix, writes, bases);
-            return await Prepare(writes, bases, op == null ? "finish" : "dispatch", "decision");
+            return await Prepare(writes, bases, duplicate != null ? "think" : op == null ? "finish" : "dispatch", "decision");
         }
 
         if (command == "publish")
@@ -534,6 +647,8 @@ static class Outreach
         var operation = (JsonObject)state["operation"]!;
         var reply = operation["capability_id"]!.ToString() == "native-reply";
         if (!reply && status == "prepared") throw new RuntimeFailure("result", "Prepared is a reply status");
+        var recorded = (JsonArray)(state["effects"] ??= new JsonArray());
+        ExternalEffects.RecordReceipt(recorded, operation, receipt, step);
         var resultWrites = new Dictionary<string, string> { [prefix + $"result-{step}.json"] = JsonHelp.Write(receipt) };
         var resultBases = new Dictionary<string, string>();
         if (reply && status == "succeeded")

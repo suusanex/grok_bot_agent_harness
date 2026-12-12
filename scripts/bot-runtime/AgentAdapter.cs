@@ -163,13 +163,21 @@ static class AgentAdapter
                 envelope["result"]?["payloads"] is not JsonArray { Count: 1 } payloads ||
                 payloads[0]?["text"]?.GetValue<string>() is not string body)
                 return run;
-            JsonObject? read;
-            try { read = (JsonNode.Parse(body) as JsonObject)?["git_read"] as JsonObject; }
+            JsonObject? request;
+            try { request = JsonNode.Parse(body) as JsonObject; }
             catch (System.Text.Json.JsonException) { return run; }
-            if (read == null) return run;
+            if (request is not { Count: 1 } || (request["external_effect"] is not JsonObject && request["git_read"] is not JsonObject))
+                return run;
             if (++requests > 256)
-                return new AgentRun(-1, run.Stdout, "Gateway judgment exceeded its 256 Git material reads", false);
-            message = await GitMaterialAsync(workspace, revision, read, included);
+                return new AgentRun(-1, run.Stdout, "Gateway judgment exceeded its request budget", false);
+            if (request["external_effect"] is JsonObject effect)
+            {
+                // 最終判断前の終了でも実行後の報告を残す。代行依頼や実行許可ではない。
+                File.AppendAllText(Path.Combine(round, "effects.jsonl"), effect.ToJsonString() + "\n", Utf8);
+                message = "外部効果の報告を記録した。既に行った操作を重ねず、同じ依頼の判断を続けてください。";
+                continue;
+            }
+            message = await GitMaterialAsync(workspace, revision, (JsonObject)request["git_read"]!, included);
             File.WriteAllText(readSet, included.ToJsonString());
         }
     }
@@ -283,6 +291,8 @@ static class AgentAdapter
             var operation = intake.Operations.FirstOrDefault(item => item.OperationId == operationId);
             if (operation?.ResultBody is null) continue;
             evidence.Append("operation: ").AppendLine(operationId);
+            evidence.Append("capability_id: ").AppendLine(operation.CapabilityId);
+            evidence.Append("arguments: ").AppendLine(operation.Arguments.ToJsonString());
             evidence.Append("status: ").AppendLine(operation.ResultStatus);
             evidence.AppendLine(operation.ResultBody);
         }
