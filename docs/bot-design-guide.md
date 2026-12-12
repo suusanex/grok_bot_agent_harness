@@ -19,7 +19,7 @@ Bot 固有部（利用側リポジトリ）と共通機構（本ハーネス）�
 ## 2. カタログと記憶資源を定義する
 
 1. 書き換え対象となる Markdown ファイルを `resources` に登録し、`writers` を最小権限に絞ります。チャットからの更新を複数 Bot で共有するファイルのみ `"merge_chat_updates": true` にします。
-2. 組み込み 5 能力（[docs/tool-contracts.md](tool-contracts.md)）から必要な最小限を `bots[].capabilities` に選びます。公開 Web で取得できる情報を Bot 側へ委譲するカスタム読取能力を増やさないでください。
+2. 組み込み 6 能力（[docs/tool-contracts.md](tool-contracts.md)）から必要な最小限を `bots[].capabilities` に選びます。公開 Web で取得できる情報を Bot 側へ委譲するカスタム読取能力を増やさないでください。
 3. 能力説明にプロジェクトや連携先の補足が必要な場合は、Runtime コードを変更せず `bots[].capability_descriptions` に書きます。
 4. 判断時の補足参照資料は `reference_files` / `reference_directories` に列挙します（`MemoryDiff` の変更対象にはなりません）。
 

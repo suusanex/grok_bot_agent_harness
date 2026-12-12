@@ -12,7 +12,7 @@ Bot 固有の定義・ロール・記憶・運用履歴は利用側のプライ�
 flowchart TB
   subgraph Caller["起動元環境"]
     Bot["起動元 Bot (Grok Bot / Business Dot)"]
-    Native["組み込み能力 (x-fetch, notion-fetch, notion-question, hatena-save, native-reply)"]
+    Native["組み込み能力 (x-fetch, notion-fetch, notion-question, notion-append, hatena-save, native-reply)"]
     Bot <--> Native
   end
 
@@ -35,8 +35,8 @@ flowchart TB
 ## 特徴
 
 - **Git バックエンドによる状態・記憶の保全**: 受付原文・判断出力・記憶ファイル差分・操作結果・配信記録を Git コミットとして追跡し、競合検出（`premise_changed`）と冪等な再公開（`publish` / `recover-publication`）を行います。
-- **バックエンド主体の調査・判断**: 判断担当 LLM が自身の標準ツール・Git 資料・公開情報で調査を完結でき、起動元 Bot には固有認証が必要な読取・外部書込み・本人返信（`notion-fetch` / `x-fetch` / `notion-question` / `hatena-save` / `native-reply`）だけを安全に委譲します。
-- **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 5 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
+- **バックエンド主体の調査・判断**: 判断担当 LLM が自身の標準ツール・Git 資料・公開情報で調査を完結でき、起動元 Bot には固有認証が必要な読取・外部書込み・本人返信（`notion-fetch` / `x-fetch` / `notion-question` / `notion-append` / `hatena-save` / `native-reply`）だけを安全に委譲します。
+- **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 6 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
 - **2 つの起動経路**:
   - **Outreach 経路 (`start` / `result` / `publish`)**: Grok CLI または OpenClaw Gateway を使った共通フロー。
   - **Dot ファイル交換経路 (`dot-exchange` + `Render-DotApply.ps1`)**: Business 版 Dot から接続 PC の独立ホストへ `request.json` / `result-<opId>.json` 経由で連携する常駐ホストと、設定プロンプト生成テンプレート。

@@ -283,7 +283,7 @@ static class AgentAdapter
         var resources = catalog.Readable(bot);
         var memoryFiles = string.Join(" と ", resources.Select(r => r.ResourceId + ".md"));
         var resourceIds = string.Join(" か ", resources.Select(r => r.ResourceId));
-        var capabilityIds = string.Join("、", bot.Capabilities);
+        var capabilityIds = string.Join("、", bot.AllowedCapabilities());
         var readCapability = bot.Capabilities.FirstOrDefault(c => BotCatalog.AllowsRegisteredFetch(bot, c));
         var fetchGuidance = readCapability is null
             ? "許可能力にある操作だけを使い、不要な取得委譲はしない。"

@@ -12,7 +12,7 @@
 
 ### スキーマ
 
-利用可能な能力は共通 Runtime 固定の組み込み 5 能力（`notion-fetch`、`x-fetch`、`notion-question`、`hatena-save`、`native-reply`）のみです。カタログのトップレベルに独自の `capabilities` 配列を定義することはできません。
+利用可能な能力は共通 Runtime 固定の組み込み 6 能力（`notion-fetch`、`x-fetch`、`notion-question`、`notion-append`、`hatena-save`、`native-reply`）のみです。カタログのトップレベルに独自の `capabilities` 配列を定義することはできません。
 
 ```json
 {

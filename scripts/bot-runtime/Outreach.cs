@@ -201,7 +201,8 @@ static class Outreach
                 : "紹介・通知時は必要に応じて既存の履歴や記録を確認する。未確認の試行は実配信や好意の根拠にしない。";
             var latest = step == 1 ? "今回の操作結果はまだ存在しない。" :
                 $"今回の受付で得た操作と実結果は workspace/{prefix} の decision-N.json と result-N.json（N=1～{step - 1}）。確認した範囲、記載なし、資料の更新日を根拠として扱う。unavailable や failed は「検索済みの候補ゼロ」ではない。既存結果を再利用し、自分の利用可能な手段や条件変更・代替情報源で結論に必要な情報を得られるか検討する。更新後の変化が不明でも同じ版・同じ範囲の再読では解消できず、既に実施した同一操作の機械的再送もしない。新しい情報を見込めず材料不足なら uncertain、十分調べて案内価値がないなら quiet を選ぶ。";
-            var capabilityGuides = string.Join("\n", bot.Capabilities.Select(id => $"- {id}: {catalog.DescribeCapability(bot, id)}"));
+            var allowed = bot.AllowedCapabilities(state["trigger"]?.ToString());
+            var capabilityGuides = string.Join("\n", allowed.Select(id => $"- {id}: {catalog.DescribeCapability(bot, id)}"));
             var gateway = state["backend"]?.ToString() == "openclaw";
             var destination = gateway ? "Gatewayの応答本文" : $"round-{step}/decision.json";
             var prompt = $"""
@@ -220,7 +221,7 @@ static class Outreach
                 外部書込みと本人への通知は、許可された操作として起動元Botに引き渡す。能力登録は権限の上限であり、接続成功の証拠でも、毎回呼ぶべき必須工程でもない。
                 {destination} だけに判断をJSONで書いて終了する。outcome は notify / quiet / uncertain / updated / operation、reason は理由。
                 記憶の変更があれば memory_updates に resource_id,before,after,sources（intake または result）を持つ差分を書く。
-                操作が必要なら operation に capability_id と arguments を入れる。許可能力と境界（{string.Join(", ", bot.Capabilities)}）:
+                操作が必要なら operation に capability_id と arguments を入れる。許可能力と境界（{string.Join(", ", allowed)}）:
                 {capabilityGuides}
                 notify は native-reply と組み合わせ、arguments.body に本人に届ける本文を書く。他の能力を依頼するときは outcome を operation にし、実結果を受けてから続ける。quiet / uncertain / updated に operation は付けない。
                 差分の例は以下。beforeは記憶に一度だけ現れる文字列、sourcesは文字列の配列とする。
@@ -300,6 +301,7 @@ static class Outreach
                     var explicitWrite = cap switch
                     {
                         "notion-question" => HasText("target") && HasText("question"),
+                        "notion-append" => HasText("body"),
                         "hatena-save" => HasText("url"),
                         _ => false
                     };
@@ -309,7 +311,7 @@ static class Outreach
                         decision["outcome"] = outcome;
                         raw = decision.ToJsonString();
                     }
-                    if (!bot.Capabilities.Contains(cap))
+                    if (!allowed.Contains(cap))
                         throw new RuntimeFailure("capability", "Unexpected capability: " + cap);
                     if (cap == "notion-question" && !explicitWrite)
                         throw new RuntimeFailure("decision", "Expected notion-question target and question text");

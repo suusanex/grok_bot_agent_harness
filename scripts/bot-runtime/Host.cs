@@ -376,7 +376,7 @@ sealed class RuntimeHost
         {
             var item = node as JsonObject ?? throw new RuntimeFailure("decision_invalid", "Operation must be an object.");
             var capabilityId = JsonHelp.RequiredString(item, "capability_id");
-            if (!bot.Capabilities.Contains(capabilityId))
+            if (!bot.AllowedCapabilities().Contains(capabilityId))
                 throw new RuntimeFailure("capability_forbidden", "Capability is not registered: " + capabilityId);
             var capability = BotCatalog.GetCapability(capabilityId);
             var localKey = JsonHelp.RequiredString(item, "local_key");
