@@ -32,6 +32,9 @@ static class DotExchange
         var mode = flags.GetValueOrDefault("mode", "once");
         if (mode is not ("once" or "watch"))
             throw new RuntimeFailure("usage", "Expected --mode once or watch");
+        var recovery = flags.GetValueOrDefault("recover-request");
+        if (recovery != null && (mode != "once" || recovery.Length != 64 || !recovery.All(char.IsAsciiHexDigitLower)))
+            throw new RuntimeFailure("usage", "Recovery requires --mode once and a lowercase SHA256 request key");
 
         var fallbackSeconds = 300;
         if (flags.TryGetValue("fallback-seconds", out var fallbackRaw) && (!int.TryParse(fallbackRaw, out fallbackSeconds) || fallbackSeconds < 0))
@@ -82,6 +85,14 @@ static class DotExchange
 
             if (mode == "once")
             {
+                if (recovery != null)
+                {
+                    var outcome = await ProcessDirectoryAsync(catalog, PathSafety.Combine(exchangeDir, recovery),
+                        dataRoot, remote, branch, allowedBots, logPath, launch, recover: true);
+                    if (outcome != DirectoryOutcome.Processed)
+                        throw new RuntimeFailure("recovery_failed", "Cannot recover request; inspect response.json and host log");
+                    return new JsonObject { ["status"] = "ok", ["mode"] = mode, ["recovered"] = recovery };
+                }
                 var summary = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch);
                 summary["status"] = "ok";
                 summary["mode"] = "once";
@@ -292,7 +303,8 @@ static class DotExchange
         string branch,
         HashSet<string> allowedBots,
         string logPath,
-        Func<string, Task<AgentRun>>? launch)
+        Func<string, Task<AgentRun>>? launch,
+        bool recover = false)
     {
         var reqKey = Path.GetFileName(reqDir);
         var requestPath = Path.Combine(reqDir, "request.json");
@@ -314,7 +326,12 @@ static class DotExchange
             }
         }
 
-        if (existingState is "finished" or "error") return DirectoryOutcome.Skipped;
+        if (recover)
+        {
+            if (existingState != "error" || existingResponse?["outreach_phase"]?.ToString() != "decision_invalid")
+                throw new RuntimeFailure("invalid_state", "Expected a saved decision_invalid error");
+        }
+        else if (existingState is "finished" or "error") return DirectoryOutcome.Skipped;
 
         if (existingState is "execute" or "waiting" && existingResponse is not null)
         {
@@ -370,12 +387,14 @@ static class DotExchange
         }
         catch (RuntimeFailure ex)
         {
+            if (recover) throw;
             WriteError(responsePath, logPath, reqKey, "validate", ex.Code, ex.Message, null);
             return DirectoryOutcome.Error;
         }
 
         if (!allowedBots.Contains(bot))
         {
+            if (recover) throw new RuntimeFailure("bot_not_allowed", "Bot is not permitted on dot-exchange");
             WriteError(responsePath, logPath, reqKey, "validate", "bot_not_allowed",
                 $"Bot '{bot}' is not permitted on dot-exchange.", null);
             return DirectoryOutcome.Error;
@@ -385,12 +404,28 @@ static class DotExchange
         try
         {
             var snapshot = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+            if (recover)
+            {
+                var opId = $"{snapshot.EventId}-{snapshot.Step}";
+                var round = Path.Combine(dataRoot, "events", snapshot.EventId, "agent", $"round-{snapshot.Step}");
+                if (reqKey != Hashing.Sha256(bot + "|" + eventKey) || snapshot.Phase != "decision_invalid"
+                    || existingResponse!["event_id"]?.ToString() != snapshot.EventId
+                    || existingResponse["step"]?.GetValue<int>() != snapshot.Step
+                    || File.Exists(Path.Combine(reqDir, $"started-{opId}.json"))
+                    || File.Exists(Path.Combine(reqDir, $"result-{opId}.json"))
+                    || File.Exists(Path.Combine(reqDir, $"delivered-{opId}.json"))
+                    || !File.Exists(Path.Combine(round, "decision.json"))
+                    || !File.Exists(Path.Combine(round, "revision.txt"))
+                    || !File.Exists(Path.Combine(round, "gateway-read-hashes.json")))
+                    throw new RuntimeFailure("invalid_state", "Missing evidence, mismatched event or operation already started");
+            }
             if (snapshot.Phase != "new")
             {
                 if (!string.Equals(snapshot.Trigger, trigger, StringComparison.Ordinal) ||
                     !string.Equals(snapshot.ReplyTo, replyTo, StringComparison.Ordinal) ||
                     !string.Equals(snapshot.InputText, text, StringComparison.Ordinal))
                 {
+                    if (recover) throw new RuntimeFailure("event_conflict", "Event input changed");
                     WriteError(responsePath, logPath, reqKey, "validate", "event_conflict",
                         "Event already contains a different input, trigger, or reply_to.", snapshot);
                     return DirectoryOutcome.Error;
@@ -419,6 +454,19 @@ static class DotExchange
             if (timeoutStr is not null) startFlags["timeout-seconds"] = timeoutStr;
 
             JsonObject response;
+            if (recover)
+            {
+                var backup = Path.Combine(reqDir, $"response-invalid-{snapshot.Step}.json");
+                if (!File.Exists(backup)) File.Copy(responsePath, backup);
+                startFlags["reuse-decision"] = "true";
+                startFlags["reuse-step"] = snapshot.Step.ToString();
+                WriteProcessing(responsePath, snapshot.EventId, "recover", snapshot.Step, null);
+                currentStage = "recover";
+                var result = await Outreach.RunAsync("start", startFlags, launch, catalog);
+                var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
+                WriteResponseAtomic(responsePath, logPath, reqKey, FromOutreachResult(result, after));
+                return DirectoryOutcome.Processed;
+            }
             switch (snapshot.Phase)
             {
                 case "finished":
@@ -551,6 +599,7 @@ static class DotExchange
         }
         catch (Exception ex)
         {
+            if (recover && currentStage == "validate") throw;
             Outreach.EventSnapshot? afterFailure = null;
             try { afterFailure = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey); }
             catch (Exception) { }
@@ -692,10 +741,67 @@ static class DotExchange
 
     public static async Task SelfTestAsync()
     {
+        await TestDecisionRecoveryAsync();
         await TestTaskScheduledAndChatRoundTripAsync();
         await TestDigestScheduledChatAndDeliveryAsync();
         await TestBotCapAndErrorIsolationAsync();
         await TestRecoveryAndInFlightPreservationAsync();
+    }
+
+    private static async Task TestDecisionRecoveryAsync()
+    {
+        const string reply = "本文「引用」\"\ncapability_id: other\n{例}";
+        var fields = $"outcome: notify\r\nreason: A:B\nbody:\n{reply}\nEND_BODY";
+        Expect(DecisionInput.Parse(fields)["operation"]?["arguments"]?["body"]?.ToString() == reply, "reply altered");
+        var action = DecisionInput.Parse("outcome: operation\nreason: test\ncapability_id: notion-fetch\narguments: {\"target\":\"status\"}");
+        Expect(action["operation"]?["capability_id"]?.ToString() == "notion-fetch", "missing operation");
+        foreach (var invalid in new[]
+        {
+            fields[..^1], fields + "\nEND_BODY", "reason: x\n" + fields, "arguments: {}\n" + fields,
+            """{"outcome":"quiet","outcome":"notify","reason":"duplicate"}""",
+            """{"outcome":"notify","reason":"conflict","operation":{"capability_id":"hatena-save","arguments":{"url":"https://example.org"}}""",
+            """{"outcome":"notify","reason":"cut","operation":{"arguments":{"body":"part""",
+            """{"outcome":"quiet","reason":"cut","memory_updates":[{}"""
+        })
+        {
+            try { DecisionInput.Parse(invalid); }
+            catch (Exception e) when (e is RuntimeFailure or System.Text.Json.JsonException) { continue; }
+            throw new InvalidOperationException("Ambiguous decision accepted");
+        }
+        await using var fx = await TestFixture.CreateAsync("saved");
+        const string bot = "digest-advisor", ev = "saved-1";
+        var key = fx.ReqKey(bot, ev);
+        var dir = Path.Combine(fx.ExchangeDir, key);
+        fx.WriteRequest(bot, "chat", ev, "追加の依頼");
+        string round = "";
+        await fx.ScanAsync(r =>
+        {
+            round = r;
+            File.WriteAllText(Path.Combine(r, "decision.json"), "{invalid");
+            File.WriteAllText(Path.Combine(r, "gateway-read-hashes.json"), "{}");
+            return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        var error = fx.ReadResponse(key);
+        Expect(error["outreach_phase"]?.ToString() == "decision_invalid", "missing error");
+        var flags = WithFlag(fx.Flags, "recover-request", key);
+        Task<AgentRun> NoLaunch(string _) => throw new InvalidOperationException("unexpected agent launch");
+        var saved = Path.Combine(round, "decision.json");
+        const string raw = """{"outcome":"notify","reason":"test","operation":{"capability_id":"native-reply","arguments":{"body":"ok"}},"memory_updates":[]""";
+        File.WriteAllText(saved, raw);
+        await fx.ScanAsync(NoLaunch);
+        var opId = error["event_id"] + "-1";
+        fx.WriteStarted(key, $"started-{opId}.json", opId, "native-reply");
+        Expect((await ThrowsAsync(() => RunAsync(flags, NoLaunch))).Code == "invalid_state", "started operation replayed");
+        File.Delete(Path.Combine(dir, $"started-{opId}.json"));
+        await RunAsync(flags, NoLaunch);
+        var handoff = fx.ReadResponse(key);
+        Expect(handoff["state"]?.ToString() == "execute" && handoff["operation_id"]?.ToString() == opId
+            && File.ReadAllText(saved) == raw && File.Exists(Path.Combine(dir, "response-invalid-1.json")), "saved decision lost");
+        Expect((await ThrowsAsync(() => RunAsync(flags, NoLaunch))).Code == "invalid_state", "handoff repeated");
+        fx.WriteStarted(key, $"started-{opId}.json", opId, "native-reply");
+        fx.WriteResult(key, $"result-{opId}.json", new JsonObject { ["operation_id"] = opId, ["status"] = "prepared" });
+        await fx.ScanAsync(NoLaunch);
+        Expect(fx.ReadResponse(key)["delivery_status"]?.ToString() == "prepared", "recovery delivery mismatch");
     }
 
     private static async Task TestTaskScheduledAndChatRoundTripAsync()
@@ -810,7 +916,7 @@ static class DotExchange
         fx.WriteRequest("digest-advisor", "routine", "digest-sched-quiet", "朝のダイジェスト定期");
         await fx.ScanAsync(r =>
         {
-            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"候補なし"}""", Utf8NoBom);
+            File.WriteAllText(Path.Combine(r, "decision.json"), "outcome: quiet\nreason: 候補なし", Utf8NoBom);
             return Task.FromResult(new AgentRun(0, "", "", false));
         });
         Expect(fx.ReadResponse(qKey)["outcome"]?.GetValue<string>() == "quiet", "digest quiet failed");
@@ -821,7 +927,7 @@ static class DotExchange
         await fx.ScanAsync(r =>
         {
             File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"notify","reason":"新着記事","operation":{"capability_id":"native-reply","arguments":{"body":"N20261204-01 https://example.org/day1"}}}""", Utf8NoBom);
+                "outcome: notify\nreason: 新着記事\nbody:\nN20261204-01 https://example.org/day1\nEND_BODY", Utf8NoBom);
             return Task.FromResult(new AgentRun(0, "", "", false));
         });
         var day1Op = fx.ReadResponse(day1Key)["operation_id"]!.GetValue<string>();
@@ -836,7 +942,7 @@ static class DotExchange
         await fx.ScanAsync(r =>
         {
             File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"notify","reason":"翌日記事","operation":{"capability_id":"native-reply","arguments":{"body":"N20261205-01 https://example.org/day2"}}}""", Utf8NoBom);
+                """{"outcome":"notify","reason":"翌日記事","operation":{"capability_id":"native-reply","arguments":{"body":"N20261205-01 https://example.org/day2"}}""", Utf8NoBom);
             return Task.FromResult(new AgentRun(0, "", "", false));
         });
         Expect(fx.ReadResponse(day2Key)["state"]?.GetValue<string>() == "execute", "day1 prepared blocked day2");

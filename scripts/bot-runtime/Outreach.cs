@@ -5,7 +5,90 @@ using System.Text.RegularExpressions;
 
 namespace BotRuntime;
 
-// One durable conversation per upstream event. Only publication is replayable.
+// 判断の原文は保存したまま、公開・操作用のオブジェクトをここで組み立てる。
+static class DecisionInput
+{
+    private static JsonObject Object(string text) =>
+        JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false })
+            as JsonObject ?? throw new RuntimeFailure("decision", "Expected a JSON object");
+
+    public static JsonObject Parse(string raw)
+    {
+        var text = raw.Trim();
+        if (text.StartsWith('{'))
+        {
+            // 旧形式は項目順を問わず、外側の閉じ括弧一つだけを補える場合に限る。
+            JsonObject legacy;
+            try { legacy = Object(text); }
+            catch (JsonException)
+            {
+                legacy = Object(text + "}");
+                // 括弧の救済と、旧Gatewayの操作種別の読み替えを重ねない。
+                if (legacy["outcome"]?.ToString() == "notify" &&
+                    (legacy["operation"] as JsonObject)?["capability_id"]?.ToString() != "native-reply")
+                    throw new RuntimeFailure("decision", "Conflicting notification operation");
+            }
+            if (legacy.ContainsKey("git_read") || legacy.ContainsKey("body") ||
+                legacy.ContainsKey("arguments") || legacy.ContainsKey("capability_id"))
+                throw new RuntimeFailure("decision", "Mixed decision formats");
+            return legacy;
+        }
+
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+        var updates = new JsonArray();
+        var lines = text.Replace("\r\n", "\n").Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i].Trim();
+            if (line.Length == 0) continue;
+            if (line == "body:")
+            {
+                // 本文の行を操作や記憶への指示として再解釈しない。
+                if (lines[^1].Trim() != "END_BODY" || i + 2 >= lines.Length ||
+                    lines.Skip(i + 1).SkipLast(1).Any(l => l.Trim() == "END_BODY"))
+                    throw new RuntimeFailure("decision", "Missing or ambiguous reply boundary");
+                fields.Add("body", string.Join("\n", lines, i + 1, lines.Length - i - 2));
+                break;
+            }
+            var split = line.IndexOf(':');
+            if (split < 1) throw new RuntimeFailure("decision", "Expected a decision field");
+            var key = line[..split].Trim();
+            var value = line[(split + 1)..].Trim();
+            if (key == "memory_updates") updates.Add((JsonNode)Object(value));
+            else if (key is not ("outcome" or "reason" or "confirmation" or "capability_id" or "arguments")
+                     || !fields.TryAdd(key, value))
+                throw new RuntimeFailure("decision", "Unknown or repeated decision field");
+        }
+        var decision = new JsonObject
+        {
+            ["outcome"] = fields.GetValueOrDefault("outcome"),
+            ["reason"] = fields.GetValueOrDefault("reason"),
+            ["memory_updates"] = updates
+        };
+        if (fields.TryGetValue("confirmation", out var confirmation))
+            decision["confirmation"] = Object(confirmation);
+        if (fields.TryGetValue("body", out var body))
+        {
+            if (fields.GetValueOrDefault("outcome") != "notify" || fields.ContainsKey("capability_id") || fields.ContainsKey("arguments"))
+                throw new RuntimeFailure("decision", "Unexpected reply body or conflicting operation");
+            decision["operation"] = new JsonObject
+            {
+                ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = body }
+            };
+        }
+        else if (fields.ContainsKey("capability_id") || fields.ContainsKey("arguments"))
+        {
+            if (fields.GetValueOrDefault("outcome") != "operation" || !fields.TryGetValue("arguments", out var args))
+                throw new RuntimeFailure("decision", "Expected operation with arguments");
+            decision["operation"] = new JsonObject
+            {
+                ["capability_id"] = fields.GetValueOrDefault("capability_id"), ["arguments"] = Object(args)
+            };
+        }
+        return decision;
+    }
+}
+
 static class Outreach
 {
     private static JsonArray Targets(string body) => new JsonArray(
@@ -219,13 +302,18 @@ static class Outreach
                 調査・探索・既知照合・判断の主体はあなた自身。公開Web・RSS・リンク先記事・セッション内で使えるツール/MCP/連携・Git資料（または git_read）で完結する調査や読取りは自分で行い、同じ仕事を起動元Botへ委譲しない。
                 登録された取得操作は通常の取得手順ではなく、このセッションのツール・認証・読める範囲では対象を取得できず、起動元Botの接続なら補える場合（または本人が起動元の取得元を明示指定した場合）に限り使う補助手段である。自分にその手段がないと分かっていれば、失敗を実演してから委譲する必要はない。
                 外部書込みと本人への通知は、許可された操作として起動元Botに引き渡す。能力登録は権限の上限であり、接続成功の証拠でも、毎回呼ぶべき必須工程でもない。
-                {destination} だけに判断をJSONで書いて終了する。outcome は notify / quiet / uncertain / updated / operation、reason は理由。
-                記憶の変更があれば memory_updates に resource_id,before,after,sources（intake または result）を持つ差分を書く。
-                操作が必要なら operation に capability_id と arguments を入れる。許可能力と境界（{string.Join(", ", allowed)}）:
+                {destination} だけに「項目名: 値」を1行ずつ書く。前置き・コードフェンス・外側のJSONは不要。
+                outcome は notify / quiet / uncertain / updated / operation の一つ、reason は理由。どちらも必須。
+                任意の confirmation は1行のJSONオブジェクト。記憶変更は差分ごとに次の形式で1行。beforeは記憶に一度だけ現れる文字列、sourcesは intake または result の配列。
+                memory_updates: {"""{"resource_id":"対象資源ID","before":"既存の一節","after":"訂正後","sources":["intake"]}"""}
+                outcome が operation のときだけ capability_id: 能力ID と arguments: 引数のJSONオブジェクト を別々の行に書く。実結果を受けてから続ける。許可能力と境界（{string.Join(", ", allowed)}）:
                 {capabilityGuides}
-                notify は native-reply と組み合わせ、arguments.body に本人に届ける本文を書く。他の能力を依頼するときは outcome を operation にし、実結果を受けてから続ける。quiet / uncertain / updated に operation は付けない。
-                差分の例は以下。beforeは記憶に一度だけ現れる文字列、sourcesは文字列の配列とする。
-                {"""{"outcome":"updated","reason":"本人による訂正","memory_updates":[{"resource_id":"対象資源ID","before":"既存の一節","after":"訂正後","sources":["intake"]}]}"""}
+                notify だけは native-reply をRuntimeが組み立てる。役割や能力説明の返信用 operation.arguments.body は次の body: 欄を指す。任意項目も body: より前に置き、本文は改行・引用符をそのまま書き、最終行を END_BODY とする。例：
+                outcome: notify
+                reason: 案内する根拠
+                body:
+                本人に届ける本文
+                END_BODY
                 今回の入力原文:
                 {input}
                 """;
@@ -283,7 +371,7 @@ static class Outreach
             Dictionary<string, string> changed;
             try
             {
-                decision = JsonHelp.ParseObject(raw);
+                decision = DecisionInput.Parse(raw);
                 outcome = JsonHelp.RequiredString(decision, "outcome");
                 _ = JsonHelp.RequiredString(decision, "reason");
                 if (outcome is not ("notify" or "quiet" or "uncertain" or "updated" or "operation"))
@@ -309,7 +397,6 @@ static class Outreach
                     {
                         outcome = "operation";
                         decision["outcome"] = outcome;
-                        raw = decision.ToJsonString();
                     }
                     if (!allowed.Contains(cap))
                         throw new RuntimeFailure("capability", "Unexpected capability: " + cap);
@@ -333,7 +420,7 @@ static class Outreach
                 Save("decision_invalid");
                 throw;
             }
-            var writes = new Dictionary<string, string> { [prefix + $"decision-{step}.json"] = raw };
+            var writes = new Dictionary<string, string> { [prefix + $"decision-{step}.json"] = decision.ToJsonString() };
             if (step == 1) writes[prefix + "input.txt"] = input;
             var bases = new Dictionary<string, string>();
             var gatewayHashes = Path.Combine(round, "gateway-read-hashes.json");
@@ -386,6 +473,9 @@ static class Outreach
         {
             var trigger = Need("trigger");
             var input = File.ReadAllText(Need("text-file"));
+            if (flags.GetValueOrDefault("reuse-decision") == "true" &&
+                (Phase() != "decision_invalid" || (flags.TryGetValue("reuse-step", out var expected) && expected != step.ToString())))
+                throw new RuntimeFailure("invalid_state", "No matching invalid decision to reuse");
             if (Phase() != "new")
             {
                 if (flags.TryGetValue("backend", out var requested) && requested != (state["backend"]?.ToString() ?? "grok"))
