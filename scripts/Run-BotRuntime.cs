@@ -155,7 +155,7 @@ static class BotRuntimeEntry
         Catalog option (all runtime commands): [--catalog <file>] (defaults to ./bots/catalog.json)
         Outreach: start | result | publish --bot --event --data-root --remote [--branch main --catalog <file>]
         start: --trigger --text-file; result: --result-file
-        DotExchange: dot-exchange --data-root --remote [--branch main --catalog <file> --exchange-dir <dir> --bots <bot1,bot2> --mode once|watch --fallback-seconds 300 --max-seconds <n>]
+        DotExchange: dot-exchange --data-root --remote [--branch main --catalog <file> --exchange-dir <dir> --bots <bot1,bot2> --mode once|watch --recover-request <sha256> --fallback-seconds 300 --max-seconds <n>]
         Self-tests: --self-test | --outreach-self-test | --dot-exchange-self-test
         Commands: accept, read-view, submit-decision, return-result, resume, recover-publication, record-delivery, judge, --self-test
         Common: --data-root --remote [--branch main --catalog <file>] --namespace --environment

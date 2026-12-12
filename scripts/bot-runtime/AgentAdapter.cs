@@ -88,7 +88,7 @@ static class AgentAdapter
             last["content"] is not JsonArray content)
             throw new RuntimeFailure("gateway_history", "No completed assistant response yet for " + key);
         var text = string.Concat(content.OfType<JsonObject>().Where(c => c["type"]?.ToString() == "text").Select(c => c["text"]?.ToString()));
-        _ = JsonHelp.RequiredString(JsonHelp.ParseObject(text), "outcome");
+        _ = JsonHelp.RequiredString(DecisionInput.Parse(text), "outcome");
         File.WriteAllText(Path.Combine(round, "gateway-recovered.json"), run.Stdout);
         return text;
     }
@@ -115,7 +115,7 @@ static class AgentAdapter
                 snapshot.AppendLine("本文は必要な範囲を git_read で取得する。");
         }
         File.WriteAllText(readSet, included.ToJsonString());
-        var message = $"業務ファイルの基準は {workDirectory} 。判断の出力先はこのGateway応答。decision.json の内容を単一のJSONオブジェクトとして本文に返す。ファイル作成はホストが行う。\n"
+        var message = $"業務ファイルの基準は {workDirectory} 。判断は指定の項目形式でこのGateway応答に返す。git_read の要求だけは単一のJSONで返す。ファイル作成はホストが行う。\n"
             + File.ReadAllText(promptPath) + "\n以下はGit資料。一覧のパスをそのまま指定する。例：{\"git_read\":{\"path\":\"" + paths[0] + "\",\"offset\":0}}。offsetはUTF-16位置。\n" + snapshot;
         const int maxMessageBytes = 4 * 1024 * 1024;
         var agent = Environment.GetEnvironmentVariable("BOT_OPENCLAW_AGENT") ?? "daily-chat";

@@ -60,12 +60,38 @@
 - **`result`**: `waiting` 中の `operation_id` に対して実結果 JSON を保存・公開し、`native-reply` 以外なら Round 2 以降の再判断（`Think()`）へ進みます。
 - **`publish`**: `publishing` で Git push に失敗した公開差分を再実行・単一再ベースラインします。
 
+#### 判断の受け渡し
+
+Grok と Gateway の最終判断は1行1項目で受け取り、C# が正式な `decision-N.json` を組み立てます。例の本文にある引用符や改行はエスケープ不要です。
+
+```text
+outcome: notify
+reason: 前回からの変更を確認
+memory_updates: {"resource_id":"progress","before":"残り2件","after":"残り1件","sources":["intake"]}
+body:
+「作業A」が完了しました。
+残り1件です。
+END_BODY
+```
+
+差分は1件1行で必要な数だけ指定します。`confirmation` は任意のJSONオブジェクトです。`notify` の本文は最後に置きます。`operation` では本文欄を使わず、`capability_id` と `arguments`（JSONオブジェクト）を各1行で指定します。`quiet`、`uncertain`、`updated` では操作を指定しません。
+
+`DATA/events/<eventId>/agent/round-N/decision.json` は拡張子を維持した原文です。従来のJSONも読み、外側の `}` だけが欠けた場合は項目順を問わず補って検査します。本文の途中欠落、項目の重複、権限や差分の検査失敗は `decision_invalid` として残ります。候補なしや送達済みとは扱いません。
+
 ### 2. Dot 独立ホスト経路（`dot-exchange`）
 
 Business 版 Dot 等から接続 PC サンドボックス経由で共有ディレクトリ（`DATA/dot-exchange/<sha256(bot|event)>/`）に置かれた `request.json` と `result-<opId>.json` を `--mode once` または `--mode watch`（`FileSystemWatcher` イベント駆動、`Error` 時自動再構築、保険の `--fallback-seconds`）で処理し、内部で `Outreach` へ委譲します。
 
 - 排他マーカー: Dot 側は実行前に `started-<opId>.json` を `CreateNew` で排他確保し、完了時に `result-<opId>.json` を原子保存します。ホスト側は `started-<opId>.json` がない `result-<opId>.json` を `missing_started_marker` として拒否します。
 - 重複通知防止: `native-reply` の `prepared` 公開後に投稿する場合も `delivered-<opId>.json` の `CreateNew` 排他で一度だけ投稿します。
+
+#### 保存した判断からの再開
+
+通常の監視はエラー応答を再実行しません。管理者が対象を確認し、監視を停止した上で同じホスト引数の `--mode watch` を `--mode once --recover-request <交換ディレクトリ名の小文字64桁>` に置き換えて実行します。他の依頼は走査しません。
+
+対象は `response.json` が error で、同じ受付・段階が `decision_invalid` にあるものだけです。原文、版、読取ハッシュを維持してください。当該操作の開始・結果・配送マーカーがある場合は再開しません。元のエラーを `response-invalid-N.json` に残し、モデルを起動せず同じ公開条件で検査します。前提が変わっていれば公開を止めます。原文やマーカーを削除して再投入しないでください。
+
+監視を再開し、元の会話で同じ交換先の `response.json` から続けます。既に終了した会話にホストが自動投稿することはありません。`execute` は操作待ちです。Dot に新規受付を作らせず、元の交換先の応答読取り以降の手順（開始マーカー、実結果、終了確認、投稿の排他）だけを依頼します。`finished` は再送せず、エラーなら失敗段階を確認します。
 
 ### 3. 低レベル Host 経路
 
