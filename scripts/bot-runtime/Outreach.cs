@@ -71,7 +71,7 @@ static class ExternalEffects
     public static void RecordReceipt(JsonArray effects, JsonObject operation, JsonObject receipt, int step)
     {
         var kind = JsonHelp.RequiredString(operation, "capability_id");
-        if (!BotCatalog.IsRegisteredWrite(kind)) return;
+        if (!BotCatalog.IsRegisteredWrite(kind) && kind != "native-reply") return;
         effects.Add((JsonNode)new JsonObject
         {
             ["source"] = "runtime",
@@ -210,21 +210,42 @@ static class Outreach
         flags.TryGetValue(key, out var s) && !string.IsNullOrWhiteSpace(s)
             ? s : throw new RuntimeFailure("usage", "Missing --" + key);
 
-    private static string NeedTextFlagOrFile(IReadOnlyDictionary<string, string> flags, string textKey, string fileKey)
+    private static string NeedEventIdFlag(IReadOnlyDictionary<string, string> flags)
+    {
+        var eventId = NeedFlag(flags, "event-id");
+        if (!Regex.IsMatch(eventId, @"\Aevent-[a-f0-9]{64}\z"))
+            throw new RuntimeFailure("usage", "Invalid --event-id format.");
+        return eventId;
+    }
+
+    private static string ResolveScratchFile(string scratchDir, string rawPath)
+    {
+        var scratchFull = Path.GetFullPath(scratchDir);
+        var candidate = Path.IsPathRooted(rawPath)
+            ? Path.GetFullPath(rawPath)
+            : Path.GetFullPath(Path.Combine(scratchFull, rawPath));
+        var relative = Path.GetRelativePath(scratchFull, candidate).Replace('\\', '/');
+        if (relative == ".")
+            throw new RuntimeFailure("path", "Expected file inside scratch directory.");
+        return PathSafety.Combine(scratchFull, relative);
+    }
+
+    private static string NeedTextFlagOrFile(string scratchDir, IReadOnlyDictionary<string, string> flags, string textKey, string fileKey)
     {
         if (flags.TryGetValue(fileKey, out var filePath) && !string.IsNullOrWhiteSpace(filePath))
         {
-            var text = File.ReadAllText(filePath);
+            var resolved = ResolveScratchFile(scratchDir, filePath);
+            var text = File.ReadAllText(resolved);
             if (!string.IsNullOrWhiteSpace(text)) return text;
             throw new RuntimeFailure("usage", $"Empty --{fileKey}");
         }
         return NeedFlag(flags, textKey);
     }
 
-    private static JsonObject? OptionalJsonFlagOrFile(IReadOnlyDictionary<string, string> flags, string inlineKey, string fileKey)
+    private static JsonObject? OptionalJsonFlagOrFile(string scratchDir, IReadOnlyDictionary<string, string> flags, string inlineKey, string fileKey)
     {
         if (flags.TryGetValue(fileKey, out var path) && !string.IsNullOrWhiteSpace(path))
-            return JsonHelp.ParseObject(File.ReadAllText(path));
+            return JsonHelp.ParseObject(File.ReadAllText(ResolveScratchFile(scratchDir, path)));
         if (flags.TryGetValue(inlineKey, out var raw) && !string.IsNullOrWhiteSpace(raw))
             return JsonHelp.ParseObject(raw);
         return null;
@@ -254,9 +275,9 @@ static class Outreach
         var writableByPath = catalog.Readable(bot)
             .Where(r => r.Writers.Contains(bot.BotId))
             .ToDictionary(r => r.RelativePath.Replace('\\', '/'), StringComparer.Ordinal);
-        var statusResult = await GitProcess.RunAsync(work, "status", "--porcelain", "-z", "-uall");
+        var statusResult = await GitProcess.RunAsync(work, "status", "--porcelain", "-z", "-uall", "--ignored");
         if (statusResult.Code != 0)
-            throw new RuntimeFailure("git", "status --porcelain -z -uall\n" + statusResult.Stdout + statusResult.Stderr);
+            throw new RuntimeFailure("git", "status --porcelain -z -uall --ignored\n" + statusResult.Stdout + statusResult.Stderr);
         var tokens = statusResult.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries);
         var entries = new List<(string Path, string Xy)>();
         for (var i = 0; i < tokens.Length; i++)
@@ -280,6 +301,12 @@ static class Outreach
 
         foreach (var (path, xy) in entries)
         {
+            if (xy == "!!")
+                throw new RuntimeFailure("memory_forbidden",
+                    $"Creating ignored file '{path}' in workspace is not permitted. Write temporary files in scratch/ instead.");
+            if (string.Equals(path, $"bots/{bot.BotId}/role.md", StringComparison.Ordinal) ||
+                path.EndsWith("/role.md", StringComparison.Ordinal))
+                throw new RuntimeFailure("memory_forbidden", $"Editing role file '{path}' in workspace is not permitted.");
             if (!writableByPath.TryGetValue(path, out var resource))
                 throw new RuntimeFailure("memory_forbidden",
                     $"Editing or creating '{path}' in workspace is not permitted for bot '{bot.BotId}'. Write temporary files in scratch/ instead.");
@@ -310,19 +337,24 @@ static class Outreach
     public static async Task<JsonObject> RecordEffectAsync(Dictionary<string, string> flags)
     {
         var root = Path.GetFullPath(NeedFlag(flags, "data-root"));
-        var eventId = NeedFlag(flags, "event-id");
+        var eventId = NeedEventIdFlag(flags);
         var turnToken = NeedFlag(flags, "turn-token");
         var kind = NeedFlag(flags, "kind");
         var status = NeedFlag(flags, "status");
-        var evidence = NeedTextFlagOrFile(flags, "evidence", "evidence-file");
-        var args = OptionalJsonFlagOrFile(flags, "arguments-json", "arguments-file")
+        var dir = Path.Combine(root, "events", eventId);
+        var scratchDir = Path.Combine(dir, "scratch");
+        var evidence = NeedTextFlagOrFile(scratchDir, flags, "evidence", "evidence-file");
+        var args = OptionalJsonFlagOrFile(scratchDir, flags, "arguments-json", "arguments-file")
             ?? (flags.TryGetValue("arguments", out var altArgs) && !string.IsNullOrWhiteSpace(altArgs)
                 ? JsonHelp.ParseObject(altArgs)
                 : new JsonObject());
 
-        return WithStateLock(Path.Combine(root, "events", eventId), state =>
+        return WithStateLock(dir, state =>
         {
-            var dir = Path.Combine(root, "events", eventId);
+            if (!File.Exists(Path.Combine(dir, "state.json")))
+                throw new RuntimeFailure("invalid_state", "Unknown event: " + eventId);
+            if (JsonHelp.OptionalString(state, "event_id") is string boundId && !string.Equals(boundId, eventId, StringComparison.Ordinal))
+                throw new RuntimeFailure("invalid_state", "Event id mismatch in state.");
             if ((state["phase"]?.GetValue<string>() ?? "new") != "judging" || state["turn_committed"]?.GetValue<bool>() == true)
                 throw new RuntimeFailure("invalid_state", "Event is not in an active uncommitted judging turn.");
             if (state["turn_token"]?.GetValue<string>() != turnToken)
@@ -344,14 +376,15 @@ static class Outreach
     public static async Task<JsonObject> RequestOperationsAsync(Dictionary<string, string> flags, BotCatalog? catalog = null)
     {
         var root = Path.GetFullPath(NeedFlag(flags, "data-root"));
-        var eventId = NeedFlag(flags, "event-id");
+        var eventId = NeedEventIdFlag(flags);
         var turnToken = NeedFlag(flags, "turn-token");
-        var reason = NeedTextFlagOrFile(flags, "reason", "reason-file").Trim();
+        var dir = Path.Combine(root, "events", eventId);
+        var scratchDir = Path.Combine(dir, "scratch");
+        var reason = NeedTextFlagOrFile(scratchDir, flags, "reason", "reason-file").Trim();
         if (string.IsNullOrWhiteSpace(reason))
             throw new RuntimeFailure("decision", "Reason must not be empty.");
-        var opsFile = NeedFlag(flags, "operations-file");
-        var confirmation = OptionalJsonFlagOrFile(flags, "confirmation", "confirmation-file");
-        var dir = Path.Combine(root, "events", eventId);
+        var opsFile = ResolveScratchFile(scratchDir, NeedFlag(flags, "operations-file"));
+        var confirmation = OptionalJsonFlagOrFile(scratchDir, flags, "confirmation", "confirmation-file");
 
         string work;
         string turnRevision;
@@ -365,6 +398,8 @@ static class Outreach
             if (!File.Exists(statePath))
                 throw new RuntimeFailure("invalid_state", "Unknown event: " + eventId);
             var state = JsonHelp.ParseObject(File.ReadAllText(statePath));
+            if (JsonHelp.OptionalString(state, "event_id") is string boundId && !string.Equals(boundId, eventId, StringComparison.Ordinal))
+                throw new RuntimeFailure("invalid_state", "Event id mismatch in state.");
             if ((state["phase"]?.GetValue<string>() ?? "new") != "judging" || state["turn_committed"]?.GetValue<bool>() == true)
                 throw new RuntimeFailure("invalid_state", "Event is not in an active uncommitted judging turn.");
             if (state["turn_token"]?.GetValue<string>() != turnToken)
@@ -459,7 +494,7 @@ static class Outreach
     public static async Task<JsonObject> CompleteAsync(Dictionary<string, string> flags, BotCatalog? catalog = null)
     {
         var root = Path.GetFullPath(NeedFlag(flags, "data-root"));
-        var eventId = NeedFlag(flags, "event-id");
+        var eventId = NeedEventIdFlag(flags);
         var turnToken = NeedFlag(flags, "turn-token");
         var outcome = NeedFlag(flags, "outcome");
         if (outcome is not ("quiet" or "uncertain" or "updated"))
@@ -467,11 +502,12 @@ static class Outreach
                 outcome is "notify" or "operation"
                     ? $"Outcome '{outcome}' dispatches an operation; use 'request-operations' instead."
                     : "Outcome for 'complete' must be quiet, uncertain, or updated.");
-        var reason = NeedTextFlagOrFile(flags, "reason", "reason-file").Trim();
+        var dir = Path.Combine(root, "events", eventId);
+        var scratchDir = Path.Combine(dir, "scratch");
+        var reason = NeedTextFlagOrFile(scratchDir, flags, "reason", "reason-file").Trim();
         if (string.IsNullOrWhiteSpace(reason))
             throw new RuntimeFailure("decision", "Reason must not be empty.");
-        var confirmation = OptionalJsonFlagOrFile(flags, "confirmation", "confirmation-file");
-        var dir = Path.Combine(root, "events", eventId);
+        var confirmation = OptionalJsonFlagOrFile(scratchDir, flags, "confirmation", "confirmation-file");
 
         string work;
         string turnRevision;
@@ -484,6 +520,8 @@ static class Outreach
             if (!File.Exists(statePath))
                 throw new RuntimeFailure("invalid_state", "Unknown event: " + eventId);
             var state = JsonHelp.ParseObject(File.ReadAllText(statePath));
+            if (JsonHelp.OptionalString(state, "event_id") is string boundId && !string.Equals(boundId, eventId, StringComparison.Ordinal))
+                throw new RuntimeFailure("invalid_state", "Event id mismatch in state.");
             if ((state["phase"]?.GetValue<string>() ?? "new") != "judging" || state["turn_committed"]?.GetValue<bool>() == true)
                 throw new RuntimeFailure("invalid_state", "Event is not in an active uncommitted judging turn.");
             if (state["turn_token"]?.GetValue<string>() != turnToken)
@@ -791,7 +829,7 @@ static class Outreach
             else
             {
                 await GitProcess.RequiredAsync(work, "checkout", "--detach", "--force", revision);
-                await GitProcess.RequiredAsync(work, "clean", "-fd");
+                await GitProcess.RequiredAsync(work, "clean", "-fdx");
             }
 
             var input = File.ReadAllText(Path.Combine(dir, "input.txt"));
@@ -862,8 +900,8 @@ static class Outreach
                     {capabilityGuides}
 
                     ■ ターン終了プロトコル（必須）
-                    あなた自身が外部書込み（Notion/Hatena/外部送信等）を直接実行した場合は、結果確認後に次を記録してください（未確認は unknown）:
-                    {cli} record-effect --data-root "{root}" --event-id "{id}" --turn-token "{turnToken}" --kind "<kind>" --arguments-json "<json>" --status "<succeeded|unknown|failed|unavailable>" --evidence "<確認根拠>"
+                    あなた自身が外部書込み（Notion/Hatena/外部送信等）を直接実行した場合は、結果確認後に {scratchDir}{Path.DirectorySeparatorChar}effect-args.json へ引数 JSON を書き出し次を記録してください（未確認は unknown）:
+                    {cli} record-effect --data-root "{root}" --event-id "{id}" --turn-token "{turnToken}" --kind "<kind>" --arguments-file "{scratchDir}{Path.DirectorySeparatorChar}effect-args.json" --status "<succeeded|unknown|failed|unavailable>" --evidence "<確認根拠>"
 
                     次のいずれかで必ずこのターンを確定してから終了してください（テキスト応答だけでは判断確定になりません）:
                     1. 代行操作（検索・確認・記録・返信）を依頼する場合（複数件の独立した調査を1配列でまとめて依頼可。native-reply を含める場合は最後のみ）:

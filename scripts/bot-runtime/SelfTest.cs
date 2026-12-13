@@ -1175,17 +1175,74 @@ static class RuntimeSelfTest
             && mergedProfileAfterNotify.Contains("関心: CLI設計", StringComparison.Ordinal),
             "step>1 notify concurrent memory merge lost updates: " + mergedProfileAfterNotify);
 
-        // Unauthorized workspace edit (role.md) throws memory_forbidden cleanly without committing.
+        // Unauthorized workspace edit (role.md) & ignored workspace file throw memory_forbidden cleanly without committing.
         flags["bot"] = "digest-advisor";
         flags["event"] = "forbidden-edit";
         var roleEditErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
         {
+            var promptText = File.ReadAllText(Path.Combine(round, "prompt.md"));
+            Expect(promptText.Contains("--arguments-file", StringComparison.Ordinal)
+                && !promptText.Contains("--arguments-json", StringComparison.Ordinal),
+                "prompt should guide --arguments-file instead of --arguments-json");
             var wsRole = Path.Combine(TurnCtx(round).Workspace, "bots/digest-advisor/role.md");
             Directory.CreateDirectory(Path.GetDirectoryName(wsRole)!);
             File.WriteAllText(wsRole, "unauthorized override");
             return await CommitComplete(round, "quiet", "不正書換");
         }));
         Expect(roleEditErr.Code == "memory_forbidden", "editing role.md was permitted");
+
+        await fx.PushFileAsync(".gitignore", "*.tmp\n");
+        flags["event"] = "forbidden-ignored";
+        var ignoredErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
+        {
+            var ctx = TurnCtx(round);
+            var badIdErr = await ThrowsAsync(() => Outreach.CompleteAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["data-root"] = fx.DataRoot,
+                ["event-id"] = "../escape",
+                ["turn-token"] = ctx.TurnToken,
+                ["outcome"] = "quiet",
+                ["reason"] = "bad-id"
+            }));
+            Expect(badIdErr.Code == "usage", "invalid event-id was accepted");
+
+            var outsidePath = Path.Combine(fx.Root, "outside-ops.json");
+            File.WriteAllText(outsidePath, "[]");
+            var outsideErr = await ThrowsAsync(() => Outreach.RequestOperationsAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["data-root"] = fx.DataRoot,
+                ["event-id"] = ctx.EventId,
+                ["turn-token"] = ctx.TurnToken,
+                ["reason"] = "outside-file",
+                ["operations-file"] = outsidePath
+            }, fx.Catalog));
+            Expect(outsideErr.Code == "path", "operations-file outside scratch was accepted");
+
+            File.WriteAllText(Path.Combine(ctx.Workspace, "agent-temp.tmp"), "ignored junk");
+            return await CommitComplete(round, "quiet", "無視ファイル書込");
+        }));
+        Expect(ignoredErr.Code == "memory_forbidden", "ignored file in workspace was permitted");
+
+        // Deleting an empty remote file rejects WorkspaceMerges with premise_changed instead of treating missing as empty.
+        var emptyDeletePublisher = new Publisher(fx.Catalog, fx.DataRoot, fx.Remote, "main", null);
+        await fx.PushFileAsync("bots/digest-advisor/state.md", "");
+        var emptyBaseHunks = WorkspaceMemoryDiff.Extract("", "new line\n");
+        var missingMergeErr = await ThrowsAsync(() => emptyDeletePublisher.PublishAsync(new PublishRequest(
+            "in-empty-del",
+            "tx-empty-del",
+            Hashing.Sha256("{}"),
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            new Dictionary<string, string>(StringComparer.Ordinal),
+            null,
+            [new WorkspaceMemoryMerge("digest-state", Hashing.Sha256(""), emptyBaseHunks.Hunks, emptyBaseHunks.EditedTrailingNewline)])));
+        Expect(missingMergeErr.Code == "premise_changed", "deleted empty file was recreated by merge: " + missingMergeErr.Code);
+
+        // RecordReceipt includes native-reply so ExternalEffects stays symmetric with Duplicate.
+        var symEffects = new JsonArray();
+        ExternalEffects.RecordReceipt(symEffects, Op("native-reply", new JsonObject { ["body"] = "hi" }),
+            new JsonObject { ["operation_id"] = "op-sym-1", ["status"] = "succeeded" }, 1);
+        Expect(symEffects.Count == 1 && ExternalEffects.Duplicate(symEffects, Op("native-reply", new JsonObject { ["body"] = "hi" })) != null,
+            "native-reply receipt not tracked for deduplication");
 
         // Shared feedback from previous commits is visible inside a fresh workspace & missing history.md initializes cleanly.
         flags["bot"] = "x-post-watcher";

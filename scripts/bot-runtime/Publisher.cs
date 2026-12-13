@@ -212,9 +212,9 @@ sealed class Publisher
             {
                 var path = catalog.GetResource(wsMerge.Resource).RelativePath;
                 var current = await GitProcess.RunAsync(cache, "show", revision + ":" + path);
-                var remoteText = current.Code == 0
-                    ? NormalizeText(current.Stdout)
-                    : (wsMerge.BaseSha256 == Hashing.Sha256("") ? "" : throw new RuntimeFailure("premise_changed", "Memory resource is missing: " + wsMerge.Resource));
+                if (current.Code != 0)
+                    throw new RuntimeFailure("premise_changed", "Memory resource is missing: " + wsMerge.Resource);
+                var remoteText = NormalizeText(current.Stdout);
                 if (updatedWrites.ContainsKey(path) && Hashing.Sha256(remoteText) == wsMerge.BaseSha256) continue;
                 updatedWrites[path] = WorkspaceMemoryDiff.Apply(remoteText, wsMerge.Hunks, wsMerge.EditedTrailingNewline);
             }
