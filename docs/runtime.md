@@ -56,7 +56,7 @@
 
 - **イベント単位の継続セッション**: `start` 時に OpenClaw には固定の `gateway_session_key`（`agent:<agentId>:bot-runtime:<eventId>`）、Grok CLI には固定の `grok_session_id`（決定的 UUIDv4）を割り当て、`result` 後の継続ターンも同じセッションのまま再開します。
 - **`openclaw-models.json` の形式**: 従来の `{"<bot-id>":"<model-id>"}` に加え、`{"default_agent":"<agent-id>","bots":{"<bot-id>":{"agent":"<agent-id>","model":"<model-id>"}}}` を解釈します。`--openclaw-agent` ＞ `BOT_OPENCLAW_AGENT` ＞ `openclaw-models.json` の `agent` ＞ `default_agent` ＞ `daily-chat` の順で解決します。
-- **編集境界と作業一時ファイル**: 判断担当が編集できるのはカタログで当該 Bot に書き込み権限（`writers`）が付与されている資源だけです。`role.md` や他 Bot 資源の改変、あるいは `workspace/` 内に一時ファイルや未追跡ファイルを残すことは許可されず、`request-operations` / `complete` 実行時に `git status --porcelain -z -uall` 検査で `memory_forbidden` を返してターン確定を拒否します。一時ファイルは `DATA/events/<eventId>/scratch` に出力します。
+- **正本・編集境界・作業領域の分離**: この Git worktree（`DATA/events/<eventId>/agent/workspace`）が Bot の正式な役割（`role.md`）と永続的な業務記憶の正本です（OpenClaw 既定の個人ワークスペース `SOUL.md` / `MEMORY.md` 等を Bot の業務記憶・役割として代用しません）。一方、調査・情報収集・補助参照のための外部ツール、Skill、ローカル CLI、worktree 外の資料参照や作業用スクリプトの利用は制限せず、OpenClaw / 実行環境の権限に委ねます。Runtime が Git へ公開する変更は `workspace` 内のカタログで当該 Bot に書き込み権限（`writers`）が付与された資源への編集だけであり、`role.md`・他資源の変更や `workspace/` 内の一時ファイル・未追跡/無視ファイル残置は `request-operations` / `complete` 実行時に `git diff --name-status --no-renames -z <turn_revision>` と `git status --porcelain -z -uall --ignored` 検査で `memory_forbidden` を返してターン確定を拒否します（エージェントが `workspace` 内でローカル `git commit` した場合も `turn_revision` 基準で公開変更・禁止変更を検出します。正味変更・禁止変更ともになければ空コミット等で完了を妨げません）。Runtime CLI 用の入力や作業用一時ファイルは `DATA/events/<eventId>/scratch` に置きます。
 
 Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の設定に従います。実行前にその環境でタスクに必要な権限と非対話実行が成立することを確認してください。Runtime は権限の上書きをしません。
 
@@ -75,7 +75,7 @@ Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の
 LLM はテキスト出力の代わりに、各ターンで渡された `--turn-token` を使って以下の C# CLI コマンドを呼び出し、`state.lock` 下で明示的に外部効果記録・ターン確定を行います。
 
 - **`record-effect`**: エージェント自身が直接実行した外部書込み（確認済みなら `succeeded`、未確認なら `unknown`、`failed` / `unavailable`）を `state.json` の `effects` へ即座に追記します。同一効果の重複記録は `duplicate_effect` で拒否されます。
-- **`request-operations`**: `--reason` と `--operations-file`（1件以上の `[{ "capability_id", "arguments" }]` 配列）を検査し、権限外変更や既存 `effects` との重複がなければ `pending_operations` と差分マージ情報を `turn_committed` 状態へ確定します（`native-reply` は配列の末尾のみに指定可能）。
+- **`request-operations`**: `--reason` と `--operations-file`（1件以上の `[{ "capability_id", "arguments" }]` 配列）を検査し、権限外変更や既存 `effects` との重複がなければ `pending_operations` と差分マージ情報を `turn_committed` 状態へ確定します。結果に依存しない複数の非返信操作（検索・取得・独立した記録）は 1 配列にまとめられますが、他の操作の結果によって実施要否や内容が変わる操作は実結果を受け取った次ターンで依頼します。特に `native-reply` は先行操作の成否を確認しないまま成功報告を確定できないよう **単独 1 件の配列でのみ指定可能**（他操作との同時バッチは `decision` エラー）としています。
 - **`complete`**: さらなる代行なしで受付を完了するとき、`--outcome`（`quiet` / `uncertain` / `updated`）と `--reason`（任意で `--confirmation-file`）を指定して `turn_committed` 状態へ確定します。
 
 エージェントプロセスが異常終了またはタイムアウトしても、終了前に `request-operations` / `complete` による `turn_committed` が成立していれば成果を破棄せずそのまま公開・継続します。確定前に終了コード非0またはタイムアウトした場合は `agent_failed`、確定せずに正常終了した場合は `decision_missing` として停止します。
@@ -92,7 +92,7 @@ Business 版 Dot 等から接続 PC サンドボックス経由で共有ディ�
 
 - 排他マーカー: Dot 側は実行前に `started-<opId>.json` を `CreateNew` で排他確保し、完了時に `result-<opId>.json` を原子保存します。ホスト側は `started-<opId>.json` がない `result-<opId>.json` を `missing_started_marker` として拒否します。
 - 重複通知防止: `native-reply` の `prepared` 公開後に投稿する場合も `delivered-<opId>.json` の `CreateNew` 排他で一度だけ投稿します。
-- 中断時: `judging` で中断した場合は `interrupted_judgment` エラーとして停止し、自動再実行やチャット履歴スクレイプを行いません。`turn_committed` 済み・`preparing`・`publishing`・`ready` は `dot-exchange` の再スキャンから安全に継続できます。
+- 中断・障害回復: `judging` で未確定のまま中断した場合は `interrupted_judgment` として停止し、自動再実行やチャット履歴スクレイプを行いません。`premise_changed` や `memory_forbidden`・`decision` 等の意味的停止・契約違反も `retryable: false` の終端 `error` として再スキャン対象から外します。一方、`publishing` / `turn_committed` / `ready` / `preparing` / `waiting` における一時的な Git / 公開障害（`publication_blocked` / `git`）は `retryable: true` とし、`--mode watch` では有界バックオフ再試行（`[2s, 5s, 15s, 30s, 60s]`）のあいだ `state: "processing"` のままタイマー再起床で保存済み `Outreach` 状態から再公開・継続し（`--fallback-seconds 0` でも有効。上限到達時は `watch_retries_exhausted: true` の `error` へ遷移）、`--mode once` 等でも `response.json` を手動削除せず再スキャンで自動回復できます。
 
 ### 3. 低レベル Host 経路
 

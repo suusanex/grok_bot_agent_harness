@@ -275,33 +275,68 @@ static class Outreach
         var writableByPath = catalog.Readable(bot)
             .Where(r => r.Writers.Contains(bot.BotId))
             .ToDictionary(r => r.RelativePath.Replace('\\', '/'), StringComparer.Ordinal);
+        var entries = new Dictionary<string, string>(StringComparer.Ordinal);
+        static int KindPriority(string kind) => kind switch { "!!" => 3, "D" => 2, _ => 1 };
+        void RecordEntry(string rawPath, string kind)
+        {
+            var normalized = rawPath.Replace('\\', '/');
+            if (!entries.TryGetValue(normalized, out var existing) || KindPriority(kind) > KindPriority(existing))
+                entries[normalized] = kind;
+        }
+
+        var diffResult = await GitProcess.RunAsync(work, "diff", "--name-status", "--no-renames", "-z", turnRevision);
+        if (diffResult.Code != 0)
+            throw new RuntimeFailure("git", "diff --name-status --no-renames -z\n" + diffResult.Stdout + diffResult.Stderr);
+        var diffTokens = diffResult.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < diffTokens.Length;)
+        {
+            var statusCode = diffTokens[i++];
+            if (i >= diffTokens.Length)
+                throw new RuntimeFailure("memory_forbidden", "Unexpected git diff token: " + statusCode);
+            var firstPath = diffTokens[i++];
+            if (statusCode.Length > 0 && statusCode[0] is 'R' or 'C')
+            {
+                if (i >= diffTokens.Length)
+                    throw new RuntimeFailure("memory_forbidden", "Unexpected git diff rename token: " + statusCode);
+                RecordEntry(firstPath, "D");
+                RecordEntry(diffTokens[i++], "A");
+            }
+            else if (statusCode.StartsWith('D'))
+            {
+                RecordEntry(firstPath, "D");
+            }
+            else
+            {
+                RecordEntry(firstPath, "M");
+            }
+        }
+
         var statusResult = await GitProcess.RunAsync(work, "status", "--porcelain", "-z", "-uall", "--ignored");
         if (statusResult.Code != 0)
             throw new RuntimeFailure("git", "status --porcelain -z -uall --ignored\n" + statusResult.Stdout + statusResult.Stderr);
         var tokens = statusResult.Stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries);
-        var entries = new List<(string Path, string Xy)>();
         for (var i = 0; i < tokens.Length; i++)
         {
             var token = tokens[i];
             if (token.Length < 4)
                 throw new RuntimeFailure("memory_forbidden", "Unexpected git status token: " + token);
             var xy = token[..2];
-            var path = token[3..].Replace('\\', '/');
+            var path = token[3..];
             if (xy[0] is 'R' or 'C' || xy[1] is 'R' or 'C')
             {
                 if (i + 1 < tokens.Length)
-                    entries.Add((tokens[++i].Replace('\\', '/'), "D "));
+                    RecordEntry(tokens[++i], "D");
             }
-            entries.Add((path, xy));
+            RecordEntry(path, xy == "!!" ? "!!" : (xy[0] == 'D' || xy[1] == 'D') ? "D" : "M");
         }
 
         var writes = new Dictionary<string, string>(StringComparer.Ordinal);
         var bases = new Dictionary<string, string>(StringComparer.Ordinal);
         var merges = new List<WorkspaceMemoryMerge>();
 
-        foreach (var (path, xy) in entries)
+        foreach (var (path, kind) in entries.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
-            if (xy == "!!")
+            if (kind == "!!")
                 throw new RuntimeFailure("memory_forbidden",
                     $"Creating ignored file '{path}' in workspace is not permitted. Write temporary files in scratch/ instead.");
             if (string.Equals(path, $"bots/{bot.BotId}/role.md", StringComparison.Ordinal) ||
@@ -310,7 +345,7 @@ static class Outreach
             if (!writableByPath.TryGetValue(path, out var resource))
                 throw new RuntimeFailure("memory_forbidden",
                     $"Editing or creating '{path}' in workspace is not permitted for bot '{bot.BotId}'. Write temporary files in scratch/ instead.");
-            if (xy[0] == 'D' || xy[1] == 'D')
+            if (kind == "D")
                 throw new RuntimeFailure("memory_forbidden", $"Deleting memory resource '{path}' is not permitted.");
             var fullPath = PathSafety.Combine(work, path);
             if (!File.Exists(fullPath))
@@ -426,8 +461,8 @@ static class Outreach
                 var args = JsonHelp.RequiredObject(opObj, "arguments");
                 if (!allowed.Contains(cap))
                     throw new RuntimeFailure("capability", "Unexpected capability: " + cap);
-                if (cap == "native-reply" && i != operations.Count - 1)
-                    throw new RuntimeFailure("decision", "native-reply can only appear as the final operation in a batch.");
+                if (cap == "native-reply" && operations.Count != 1)
+                    throw new RuntimeFailure("decision", "native-reply cannot be batched with other operations; request preceding operations first and issue native-reply after verifying their results.");
                 bool HasText(string key) => args[key] is JsonValue v && v.TryGetValue<string>(out var t) && !string.IsNullOrWhiteSpace(t);
                 if (cap == "notion-question" && (!HasText("target") || !HasText("question")))
                     throw new RuntimeFailure("decision", "Expected notion-question target and question text");
@@ -879,15 +914,15 @@ static class Outreach
                     ? "参考資料:\n" + string.Join("\n", referenceList.Select(p => "- " + p)) + "\n"
                     : "";
                 prompt = $"""
-                    あなたは {bot.BotId} の判断・調査担当。作業用ワークツリー（worktree）は {work} です。
-                    ※ Gateway 既定の個人エージェントワークスペース（SOUL.md / MEMORY.md / AGENTS.md 等）はこの Bot 業務の役割・記憶ではありません（参照・編集対象外）。ファイル操作は必ず上記のイベント専用 worktree ({work}) 配下の絶対パスで行ってください。
+                    あなたは {bot.BotId} の判断・調査担当。Bot の正式な役割定義・永続的な業務記憶の正本はこの Git worktree ({work}) です。
+                    ※ Gateway 既定の個人エージェントワークスペース（SOUL.md / MEMORY.md / AGENTS.md 等）を、この Bot の正式な役割定義や永続的な業務記憶の保存先として代用しないでください。一方で、調査・情報収集・補助参照のための外部ツール、Skill、ローカル CLI、worktree 外の資料参照や作業用スクリプトの利用は制限しません（あなたの環境の能力・権限に委ねます）。
                     {AgentAdapter.TaskBoundary}
                     役割定義: {WorkPath(role)}
                     まず役割定義と必要な記憶・過去受付（{WorkPath(prefix)} 配下や同フォルダ内の他イベント）を自分のツールで直接読み、調査・判断してください。役割内の旧 `memory_updates` やテキスト項目形式の指示は、下記の現行手順に読み替えます。
 
-                    記憶資源（このイベントで編集を許可されているのは「更新可」の資源のみ。role.md や他資源の編集、worktree内への一時ファイル作成は memory_forbidden で拒否されます）:
+                    記憶資源（Runtime が Git へ公開する変更は、この worktree 内の「更新可」資源への編集のみです。worktree 内の role.md・他資源の変更や一時ファイルの残置は memory_forbidden で拒否されます）:
                     {string.Join("\n", resourceList)}
-                    {historySection}{refSection}一時ファイル（--operations-file 等）は必ず worktree 外の scratch フォルダに作成してください:
+                    {historySection}{refSection}Runtime コマンド用ファイル（--operations-file 等）や作業用の一時ファイルは worktree 外の scratch フォルダを利用してください:
                     {scratchDir}
 
                     トリガー: {state["trigger"]}
@@ -900,14 +935,14 @@ static class Outreach
                     {capabilityGuides}
 
                     ■ ターン終了プロトコル（必須）
-                    あなた自身が外部書込み（Notion/Hatena/外部送信等）を直接実行した場合は、結果確認後に {scratchDir}{Path.DirectorySeparatorChar}effect-args.json へ引数 JSON を書き出し次を記録してください（未確認は unknown）:
+                    あなた自身が外部書込み（Notion/Hatena/外部送信等）を直接実行する場合は、実行前に上記の記録済み外部効果と保存先を確認して既成功（succeeded）または成否不明（unknown）の効果を繰り返さないようにし、実行・結果確認後に {scratchDir}{Path.DirectorySeparatorChar}effect-args.json へ引数 JSON を書き出し次を記録してください（未確認は unknown）:
                     {cli} record-effect --data-root "{root}" --event-id "{id}" --turn-token "{turnToken}" --kind "<kind>" --arguments-file "{scratchDir}{Path.DirectorySeparatorChar}effect-args.json" --status "<succeeded|unknown|failed|unavailable>" --evidence "<確認根拠>"
 
                     次のいずれかで必ずこのターンを確定してから終了してください（テキスト応答だけでは判断確定になりません）:
-                    1. 代行操作（検索・確認・記録・返信）を依頼する場合（複数件の独立した調査を1配列でまとめて依頼可。native-reply を含める場合は最後のみ）:
+                    1. 代行操作（検索・確認・記録・返信）を依頼する場合（結果に依存しない複数の調査・記録操作は1配列でまとめて依頼可。他の操作の結果によって実施要否や報告内容が変わる操作は実結果を受け取った次ターンで依頼すること。特に本人への最終返信 native-reply は他操作と同時にまとめず、先行操作の実結果を確認した後に単独1件で依頼してください。未確認や失敗した操作を反映済みと報告しないこと）:
                        {scratchDir}{Path.DirectorySeparatorChar}ops-turn-{turn}.json に JSON配列 {"""[{"capability_id":"...","arguments":{...}}]"""} を書き出し、次を実行:
                        {cli} request-operations --data-root "{root}" --event-id "{id}" --turn-token "{turnToken}" --reason "<判断理由>" --operations-file "{scratchDir}{Path.DirectorySeparatorChar}ops-turn-{turn}.json"
-                    2. これ以上代行せず記憶更新または見送り・保留で完了する場合（outcome は quiet / uncertain / updated のいずれか。返信なら 1 の request-operations で native-reply を依頼）:
+                    2. これ以上代行せず記憶更新または見送り・保留で完了する場合（outcome は quiet / uncertain / updated のいずれか。返信なら 1 の request-operations で native-reply を単独依頼）:
                        {cli} complete --data-root "{root}" --event-id "{id}" --turn-token "{turnToken}" --outcome "<quiet|uncertain|updated>" --reason "<判断理由>"
 
                     過去の prepared 返信への明確な受領確認証拠がある場合のみ、--confirmation-file "{scratchDir}{Path.DirectorySeparatorChar}confirmation.json"（operation_id, body_sha256, source_quote, body_quote）を付けられます。
@@ -927,9 +962,9 @@ static class Outreach
                     {resultsBlock}
 
                     最新の記録済み外部効果: {effects.ToJsonString()}
-                    {duplicateNote}記憶を更新する場合は更新可の資源だけを {work} 配下で直接編集し、一時ファイルは {scratchDir} に置いてください。
+                    {duplicateNote}記憶を更新する場合は更新可の資源だけを {work} 配下で直接編集し、Runtime 用・作業用の一時ファイルは {scratchDir} に置いてください（外部ツール・参照の利用は制限しません。直接外部書込みを行う場合は事前に記録済み外部効果を確認し、既成功・成否不明の効果を繰り返さないこと）。
                     判断後、必ず同じイベントID・新しい `--turn-token "{turnToken}"` で次を実行してターンを確定してください:
-                    - 追加の代行や `native-reply` を依頼する場合:
+                    - 追加の代行や本人への返信（結果に依存する後続操作や `native-reply` は結果確認後に依頼し、`native-reply` は単独1件でのみ依頼可。実結果で成否を確認できた内容だけを伝え、失敗・未確認を反映済みと報告しないこと）を依頼する場合:
                       {cli} request-operations --data-root "{root}" --event-id "{id}" --turn-token "{turnToken}" --reason "<判断理由>" --operations-file "{scratchDir}{Path.DirectorySeparatorChar}ops-turn-{turn}.json"
                     - 完了する場合（outcome: quiet / uncertain / updated）:
                       {cli} complete --data-root "{root}" --event-id "{id}" --turn-token "{turnToken}" --outcome "<quiet|uncertain|updated>" --reason "<判断理由>"

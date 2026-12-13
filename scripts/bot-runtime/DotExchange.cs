@@ -7,13 +7,18 @@ namespace BotRuntime;
 static class DotExchange
 {
     private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly int[] DefaultWatchRetryDelaysMs = [2000, 5000, 15000, 30000, 60000];
+
+    private readonly record struct DirectoryScanResult(DirectoryOutcome Outcome, DateTimeOffset? NextRetryAtUtc);
 
     public static async Task<JsonObject> RunAsync(
         Dictionary<string, string> flags,
         Func<string, Task<AgentRun>>? launch = null,
         CancellationToken cancellationToken = default,
-        BotCatalog? catalog = null)
+        BotCatalog? catalog = null,
+        IReadOnlyList<int>? watchRetryDelaysMs = null)
     {
+        var retryDelays = watchRetryDelaysMs ?? DefaultWatchRetryDelaysMs;
         string Need(string key) => flags.TryGetValue(key, out var s) && !string.IsNullOrWhiteSpace(s)
             ? s : throw new RuntimeFailure("usage", "Missing --" + key);
 
@@ -83,7 +88,7 @@ static class DotExchange
 
             if (mode == "once")
             {
-                var summary = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch, openclawAgent);
+                var (summary, _) = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch, openclawAgent, isWatchMode: false, retryDelays);
                 summary["status"] = "ok";
                 summary["mode"] = "once";
                 return summary;
@@ -132,7 +137,7 @@ static class DotExchange
                     }
 
                     Interlocked.Exchange(ref dirty, 0);
-                    var scan = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch, openclawAgent);
+                    var (scan, earliestRetryAt) = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch, openclawAgent, isWatchMode: true, retryDelays);
                     scans++;
                     totalProcessed += scan["processed"]!.GetValue<int>();
                     totalWaiting += scan["waiting"]!.GetValue<int>();
@@ -152,6 +157,18 @@ static class DotExchange
                     var waitTimeout = fallbackSeconds == 0
                         ? Timeout.InfiniteTimeSpan
                         : TimeSpan.FromSeconds(fallbackSeconds);
+                    if (earliestRetryAt.HasValue)
+                    {
+                        var retryDelay = earliestRetryAt.Value - DateTimeOffset.UtcNow;
+                        if (retryDelay <= TimeSpan.Zero)
+                        {
+                            try { await Task.Delay(10, linkedCts.Token); }
+                            catch (OperationCanceledException) { break; }
+                            continue;
+                        }
+                        if (waitTimeout == Timeout.InfiniteTimeSpan || retryDelay < waitTimeout)
+                            waitTimeout = retryDelay;
+                    }
                     if (deadline.HasValue)
                     {
                         var remaining = deadline.Value - DateTimeOffset.UtcNow;
@@ -252,7 +269,31 @@ static class DotExchange
         return bots;
     }
 
-    private static async Task<JsonObject> ScanOnceAsync(
+    private static bool IsRecoverableTransientPhase(string? phase) =>
+        phase is "publishing" or "turn_committed" or "ready" or "preparing" or "waiting";
+
+    private static bool IsTransientGitFailure(string errorCode, Outreach.EventSnapshot? snapshot) =>
+        errorCode is "publication_blocked" or "git" && IsRecoverableTransientPhase(snapshot?.Phase);
+
+    private static bool IsRetryableErrorResponse(JsonObject? response)
+    {
+        if (response is null) return false;
+        if (response["retryable"] is JsonValue rv && rv.TryGetValue<bool>(out var retryable))
+            return retryable;
+        var errorCode = JsonHelp.OptionalString(response, "error_code");
+        var phase = JsonHelp.OptionalString(response, "outreach_phase");
+        return errorCode is "publication_blocked" or "git" && IsRecoverableTransientPhase(phase);
+    }
+
+    private static bool ShouldRetryErrorResponse(JsonObject? response, bool isWatchMode)
+    {
+        if (!IsRetryableErrorResponse(response)) return false;
+        if (isWatchMode && response?["watch_retries_exhausted"] is JsonValue wv && wv.TryGetValue<bool>(out var exhausted) && exhausted)
+            return false;
+        return true;
+    }
+
+    private static async Task<(JsonObject Summary, DateTimeOffset? EarliestRetryAtUtc)> ScanOnceAsync(
         BotCatalog catalog,
         string dataRoot,
         string remote,
@@ -261,13 +302,18 @@ static class DotExchange
         HashSet<string> allowedBots,
         string logPath,
         Func<string, Task<AgentRun>>? launch,
-        string? openclawAgent = null)
+        string? openclawAgent,
+        bool isWatchMode,
+        IReadOnlyList<int> watchRetryDelaysMs)
     {
         int processed = 0, waiting = 0, skipped = 0, errors = 0;
+        DateTimeOffset? earliestRetryAt = null;
         foreach (var reqDir in Directory.EnumerateDirectories(exchangeDir).OrderBy(p => p, StringComparer.Ordinal))
         {
-            var outcome = await ProcessDirectoryAsync(catalog, reqDir, dataRoot, remote, branch, allowedBots, logPath, launch, openclawAgent);
-            switch (outcome)
+            var scan = await ProcessDirectoryAsync(catalog, reqDir, dataRoot, remote, branch, allowedBots, logPath, launch, openclawAgent, isWatchMode, watchRetryDelaysMs);
+            if (scan.NextRetryAtUtc is DateTimeOffset retryAt && (!earliestRetryAt.HasValue || retryAt < earliestRetryAt.Value))
+                earliestRetryAt = retryAt;
+            switch (scan.Outcome)
             {
                 case DirectoryOutcome.Processed: processed++; break;
                 case DirectoryOutcome.Waiting: waiting++; break;
@@ -275,18 +321,18 @@ static class DotExchange
                 case DirectoryOutcome.Error: errors++; break;
             }
         }
-        return new JsonObject
+        return (new JsonObject
         {
             ["processed"] = processed,
             ["waiting"] = waiting,
             ["skipped"] = skipped,
             ["errors"] = errors
-        };
+        }, earliestRetryAt);
     }
 
     private enum DirectoryOutcome { Processed, Waiting, Skipped, Error }
 
-    private static async Task<DirectoryOutcome> ProcessDirectoryAsync(
+    private static async Task<DirectoryScanResult> ProcessDirectoryAsync(
         BotCatalog catalog,
         string reqDir,
         string dataRoot,
@@ -295,11 +341,13 @@ static class DotExchange
         HashSet<string> allowedBots,
         string logPath,
         Func<string, Task<AgentRun>>? launch,
-        string? openclawAgent = null)
+        string? openclawAgent,
+        bool isWatchMode,
+        IReadOnlyList<int> watchRetryDelaysMs)
     {
         var reqKey = Path.GetFileName(reqDir);
         var requestPath = Path.Combine(reqDir, "request.json");
-        if (!File.Exists(requestPath)) return DirectoryOutcome.Skipped;
+        if (!File.Exists(requestPath)) return new(DirectoryOutcome.Skipped, null);
 
         var responsePath = Path.Combine(reqDir, "response.json");
         string? existingState = null;
@@ -317,7 +365,19 @@ static class DotExchange
             }
         }
 
-        if (existingState is "finished" or "error") return DirectoryOutcome.Skipped;
+        if (existingState == "finished") return new(DirectoryOutcome.Skipped, null);
+        if (existingState == "error" && !ShouldRetryErrorResponse(existingResponse, isWatchMode))
+            return new(DirectoryOutcome.Skipped, null);
+        if (isWatchMode && existingState == "processing"
+            && existingResponse?["retryable"] is JsonValue retryFlag && retryFlag.TryGetValue<bool>(out var retrying) && retrying
+            && existingResponse["next_retry_at_utc"]?.GetValue<string>() is string scheduledRaw
+            && DateTimeOffset.TryParse(scheduledRaw, out var scheduledAt)
+            && DateTimeOffset.UtcNow < scheduledAt)
+        {
+            return new(DirectoryOutcome.Waiting, scheduledAt);
+        }
+
+        var previousRetries = existingResponse?["retry_count"] is JsonValue rc && rc.TryGetValue<int>(out var n) && n > 0 ? n : 0;
 
         if (existingState is "execute" or "waiting" && existingResponse is not null)
         {
@@ -329,12 +389,12 @@ static class DotExchange
                 try
                 {
                     var existingResultPath = PathSafety.Combine(reqDir, existingResultFile);
-                    if (!File.Exists(existingResultPath)) return DirectoryOutcome.Waiting;
+                    if (!File.Exists(existingResultPath)) return new(DirectoryOutcome.Waiting, null);
                 }
                 catch (RuntimeFailure ex)
                 {
                     WriteError(responsePath, logPath, reqKey, "validate", ex.Code, ex.Message, null);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
                 }
             }
         }
@@ -374,14 +434,14 @@ static class DotExchange
         catch (RuntimeFailure ex)
         {
             WriteError(responsePath, logPath, reqKey, "validate", ex.Code, ex.Message, null);
-            return DirectoryOutcome.Error;
+            return new(DirectoryOutcome.Error, null);
         }
 
         if (!allowedBots.Contains(bot))
         {
             WriteError(responsePath, logPath, reqKey, "validate", "bot_not_allowed",
                 $"Bot '{bot}' is not permitted on dot-exchange.", null);
-            return DirectoryOutcome.Error;
+            return new(DirectoryOutcome.Error, null);
         }
 
         var currentStage = "validate";
@@ -396,7 +456,7 @@ static class DotExchange
                 {
                     WriteError(responsePath, logPath, reqKey, "validate", "event_conflict",
                         "Event already contains a different input, trigger, or reply_to.", snapshot);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
                 }
             }
 
@@ -428,7 +488,7 @@ static class DotExchange
                 case "finished":
                     response = BuildFinished(snapshot.EventId, snapshot.Step, snapshot.Outcome, snapshot.OperationId, snapshot.DeliveryStatus, snapshot.DeliveryReference);
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
 
                 case "duplicate_limit":
                 case "agent_failed":
@@ -437,13 +497,13 @@ static class DotExchange
                     currentStage = "recover";
                     WriteError(responsePath, logPath, reqKey, "recover", snapshot.Phase,
                         $"Event stopped in Outreach phase '{snapshot.Phase}'.", snapshot);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
 
                 case "judging":
                     currentStage = "recover";
                     WriteError(responsePath, logPath, reqKey, "recover", "interrupted_judgment",
                         "Event stopped in uncommitted Outreach judging phase.", snapshot);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
 
                 case "waiting":
                 {
@@ -459,7 +519,7 @@ static class DotExchange
                         {
                             WriteError(responsePath, logPath, reqKey, "result", "missing_started_marker",
                                 "Cannot accept result before started marker exists: " + startedFile, snapshot);
-                            return DirectoryOutcome.Error;
+                            return new(DirectoryOutcome.Error, null);
                         }
                         currentStage = "result";
                         WriteProcessing(responsePath, snapshot.EventId, "result", snapshot.Step, opId);
@@ -467,7 +527,7 @@ static class DotExchange
                         var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
                         response = FromOutreachResult(res, after);
                         WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                        return DirectoryOutcome.Processed;
+                        return new(DirectoryOutcome.Processed, null);
                     }
 
                     if (File.Exists(startedPath))
@@ -485,7 +545,7 @@ static class DotExchange
                             ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
                         };
                         WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                        return DirectoryOutcome.Waiting;
+                        return new(DirectoryOutcome.Waiting, null);
                     }
 
                     if (existingState == "processing")
@@ -493,12 +553,12 @@ static class DotExchange
                         currentStage = "recover";
                         response = BuildExecute(snapshot.EventId, snapshot.Step, opId, snapshot.Operation);
                         WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                        return DirectoryOutcome.Processed;
+                        return new(DirectoryOutcome.Processed, null);
                     }
 
                     WriteError(responsePath, logPath, reqKey, "validate", "handoff_already_issued",
                         "Operation was already handed off for this event.", snapshot);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
                 }
 
                 case "new":
@@ -511,7 +571,7 @@ static class DotExchange
                     var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
                     response = FromOutreachResult(res, after);
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
                 }
 
                 case "publishing":
@@ -532,7 +592,7 @@ static class DotExchange
                         response = FromOutreachResult(pub, afterPub);
                     }
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
                 }
 
                 case "ready":
@@ -543,7 +603,7 @@ static class DotExchange
                     var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
                     response = FromOutreachResult(cont, after);
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
                 }
 
                 default:
@@ -557,8 +617,20 @@ static class DotExchange
             catch (Exception) { }
 
             var errorCode = ex is RuntimeFailure rf ? rf.Code : "host_error";
-            WriteError(responsePath, logPath, reqKey, currentStage, errorCode, ex.Message, afterFailure);
-            return DirectoryOutcome.Error;
+            var transient = IsTransientGitFailure(errorCode, afterFailure);
+            var retryCount = transient ? previousRetries + 1 : 0;
+            if (transient && isWatchMode && previousRetries < watchRetryDelaysMs.Count && afterFailure is not null)
+            {
+                var nextRetryAt = DateTimeOffset.UtcNow.AddMilliseconds(watchRetryDelaysMs[previousRetries]);
+                WriteTransientRetryProcessing(responsePath, logPath, reqKey, afterFailure, currentStage + "_retry",
+                    errorCode, ex.Message, retryCount, nextRetryAt);
+                return new(DirectoryOutcome.Waiting, nextRetryAt);
+            }
+
+            var watchExhausted = transient && isWatchMode && previousRetries >= watchRetryDelaysMs.Count;
+            WriteError(responsePath, logPath, reqKey, currentStage, errorCode, ex.Message, afterFailure,
+                retryable: transient, retryCount: retryCount, watchRetriesExhausted: watchExhausted);
+            return new(DirectoryOutcome.Error, null);
         }
     }
 
@@ -642,6 +714,47 @@ static class DotExchange
         });
     }
 
+    private static void WriteTransientRetryProcessing(
+        string responsePath,
+        string logPath,
+        string reqKey,
+        Outreach.EventSnapshot snapshot,
+        string stage,
+        string errorCode,
+        string errorMessage,
+        int retryCount,
+        DateTimeOffset nextRetryAtUtc)
+    {
+        var json = new JsonObject
+        {
+            ["state"] = "processing",
+            ["event_id"] = snapshot.EventId,
+            ["stage"] = stage,
+            ["step"] = snapshot.Step,
+            ["operation_id"] = snapshot.OperationId is null ? null : JsonValue.Create(snapshot.OperationId),
+            ["retryable"] = true,
+            ["retry_count"] = retryCount,
+            ["last_error_code"] = errorCode,
+            ["last_error_message"] = errorMessage,
+            ["outreach_phase"] = snapshot.Phase,
+            ["next_retry_at_utc"] = nextRetryAtUtc.ToString("O"),
+            ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        WriteTextAtomic(responsePath, JsonHelp.Write(json));
+        AppendLog(logPath, new JsonObject
+        {
+            ["event"] = "directory_transient_retry",
+            ["req_key"] = reqKey,
+            ["stage"] = stage,
+            ["error_code"] = errorCode,
+            ["error_message"] = errorMessage,
+            ["outreach_phase"] = snapshot.Phase,
+            ["retry_count"] = retryCount,
+            ["next_retry_at_utc"] = nextRetryAtUtc.ToString("O"),
+            ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        });
+    }
+
     private static void WriteError(
         string responsePath,
         string logPath,
@@ -649,7 +762,10 @@ static class DotExchange
         string stage,
         string errorCode,
         string errorMessage,
-        Outreach.EventSnapshot? snapshot)
+        Outreach.EventSnapshot? snapshot,
+        bool retryable = false,
+        int retryCount = 0,
+        bool watchRetriesExhausted = false)
     {
         var json = new JsonObject
         {
@@ -657,6 +773,7 @@ static class DotExchange
             ["stage"] = stage,
             ["error_code"] = errorCode,
             ["error_message"] = errorMessage,
+            ["retryable"] = retryable,
             ["event_id"] = snapshot is null ? null : JsonValue.Create(snapshot.EventId),
             ["outreach_phase"] = snapshot is null ? null : JsonValue.Create(snapshot.Phase),
             ["step"] = snapshot is null ? null : JsonValue.Create(snapshot.Step),
@@ -664,6 +781,10 @@ static class DotExchange
             ["gateway_session_key"] = snapshot?.GatewaySessionKey is null ? null : JsonValue.Create(snapshot.GatewaySessionKey),
             ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
         };
+        if (retryCount > 0)
+            json["retry_count"] = retryCount;
+        if (watchRetriesExhausted)
+            json["watch_retries_exhausted"] = true;
         WriteTextAtomic(responsePath, JsonHelp.Write(json));
         AppendLog(logPath, new JsonObject
         {
@@ -672,6 +793,9 @@ static class DotExchange
             ["stage"] = stage,
             ["error_code"] = errorCode,
             ["error_message"] = errorMessage,
+            ["retryable"] = retryable,
+            ["retry_count"] = retryCount,
+            ["watch_retries_exhausted"] = watchRetriesExhausted,
             ["outreach_phase"] = snapshot?.Phase,
             ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
         });
@@ -1038,7 +1162,7 @@ static class DotExchange
     {
         await using var fx = await TestFixture.CreateAsync("recovery");
 
-        // 1. preparing recovery on same event and turn == 1.
+        // 1. preparing recovery on same event and turn == 1 automatically without deleting response.json.
         var prepKey = fx.ReqKey("task-advisor", "prep-1");
         fx.WriteRequest("task-advisor", "routine", "prep-1", "準備中断テスト");
         var movedRemote = fx.Remote + ".offline";
@@ -1046,12 +1170,13 @@ static class DotExchange
         var prepScan = await fx.ScanAsync(_ => throw new InvalidOperationException("model called while remote offline"));
         Expect(prepScan["errors"]!.GetValue<int>() == 1, "expected error during offline SnapshotAsync");
         var prepErr = fx.ReadResponse(prepKey);
-        Expect(prepErr["state"]?.GetValue<string>() == "error" && prepErr["outreach_phase"]?.GetValue<string>() == "preparing",
-            "expected preparing phase recorded: " + prepErr.ToJsonString());
+        Expect(prepErr["state"]?.GetValue<string>() == "error"
+            && prepErr["outreach_phase"]?.GetValue<string>() == "preparing"
+            && prepErr["retryable"]?.GetValue<bool>() == true,
+            "expected retryable preparing error recorded: " + prepErr.ToJsonString());
         Directory.Move(movedRemote, fx.Remote);
-        File.Delete(Path.Combine(fx.ExchangeDir, prepKey, "response.json"));
         var prepRecover = await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "回復成功"));
-        Expect(prepRecover["processed"]!.GetValue<int>() == 1, "preparing recovery did not run");
+        Expect(prepRecover["processed"]!.GetValue<int>() == 1, "preparing automatic recovery did not run");
         var prepDone = fx.ReadResponse(prepKey);
         Expect(prepDone["state"]?.GetValue<string>() == "finished" && prepDone["step"]!.GetValue<int>() == 1,
             "preparing recovery incremented step or did not finish");
@@ -1116,7 +1241,7 @@ static class DotExchange
         await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "uncertain", "質問結果不明"));
         Expect(fx.ReadResponse(unkKey)["outcome"]?.GetValue<string>() == "uncertain", "unknown result did not finish uncertain");
 
-        // 4. publishing fail-once recovery (for both native-reply -> finished and notion-fetch -> round 2).
+        // 4. publishing fail-once automatic recovery (without deleting response.json) vs semantic premise_changed stop.
         fx.InstallFailOnceHook();
         var pubReplyKey = fx.ReqKey("digest-advisor", "pub-reply-1");
         fx.WriteRequest("digest-advisor", "routine", "pub-reply-1", "公開リトライテスト");
@@ -1127,8 +1252,10 @@ static class DotExchange
         fx.WriteResult(pubReplyKey, $"result-{pubReplyOp}.json", new JsonObject { ["operation_id"] = pubReplyOp, ["status"] = "prepared" });
         File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
         await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
-        Expect(fx.ReadResponse(pubReplyKey)["error_code"]?.GetValue<string>() == "publication_blocked", "expected publication_blocked");
-        File.Delete(Path.Combine(fx.ExchangeDir, pubReplyKey, "response.json"));
+        var pubReplyErr = fx.ReadResponse(pubReplyKey);
+        Expect(pubReplyErr["error_code"]?.GetValue<string>() == "publication_blocked"
+            && pubReplyErr["retryable"]?.GetValue<bool>() == true,
+            "expected retryable publication_blocked: " + pubReplyErr.ToJsonString());
         await fx.ScanAsync(_ => throw new InvalidOperationException("model called on reply publish recovery"));
         Expect(fx.ReadResponse(pubReplyKey)["state"]?.GetValue<string>() == "finished"
             && fx.ReadResponse(pubReplyKey)["delivery_status"]?.GetValue<string>() == "prepared", "reply publish recovery failed");
@@ -1142,10 +1269,80 @@ static class DotExchange
         fx.WriteResult(pubFetchKey, $"result-{pubFetchOp}.json", new JsonObject { ["operation_id"] = pubFetchOp, ["status"] = "succeeded", ["body"] = "ok" });
         File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
         await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
-        Expect(fx.ReadResponse(pubFetchKey)["error_code"]?.GetValue<string>() == "publication_blocked", "expected fetch publication_blocked");
-        File.Delete(Path.Combine(fx.ExchangeDir, pubFetchKey, "response.json"));
+        var pubFetchErr = fx.ReadResponse(pubFetchKey);
+        Expect(pubFetchErr["error_code"]?.GetValue<string>() == "publication_blocked"
+            && pubFetchErr["retryable"]?.GetValue<bool>() == true,
+            "expected retryable fetch publication_blocked: " + pubFetchErr.ToJsonString());
         await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "再判断完了"));
         Expect(fx.ReadResponse(pubFetchKey)["state"]?.GetValue<string>() == "finished", "fetch publish recovery did not enter round 2");
+
+        // 4b. Semantic premise_changed stops immediately as non-retryable error and is skipped on subsequent scans.
+        var semKey = fx.ReqKey("digest-advisor", "semantic-stop-1");
+        fx.WriteRequest("digest-advisor", "routine", "semantic-stop-1", "意味的競合テスト");
+        var semScan1 = await fx.ScanAsync(async r =>
+        {
+            await fx.PushFileAsync("bots/x-post-watcher/history.md", "先行変更 https://example.org/raced");
+            return await fx.CommitOperationsAsync(r, "競合通知",
+                new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "案内 https://example.org/raced" } }));
+        });
+        Expect(semScan1["errors"]!.GetValue<int>() == 1, "expected semantic error count 1");
+        var semErr = fx.ReadResponse(semKey);
+        Expect(semErr["state"]?.GetValue<string>() == "error"
+            && semErr["error_code"]?.GetValue<string>() == "premise_changed"
+            && semErr["retryable"]?.GetValue<bool>() == false,
+            "semantic stop must not be retryable: " + semErr.ToJsonString());
+        var semScan2 = await fx.ScanAsync(_ => throw new InvalidOperationException("model called on non-retryable semantic stop"));
+        Expect(semScan2["processed"]!.GetValue<int>() == 0 && semScan2["errors"]!.GetValue<int>() == 0,
+            "semantic stop was retried: " + semScan2.ToJsonString());
+
+        // 4c. Watch mode (--fallback-seconds 0) retries transient publish failures via retry timer without extra file events,
+        //     and stops self-waking as watch_retries_exhausted=true when retries are exhausted (still recoverable by once).
+        var watchPubKey = fx.ReqKey("digest-advisor", "watch-pub-1");
+        var watchPubReqDir = Directory.CreateDirectory(Path.Combine(fx.ExchangeDir, watchPubKey)).FullName;
+        var watchFailKey = fx.ReqKey("task-advisor", "watch-fail-1");
+        var watchFailReqDir = Directory.CreateDirectory(Path.Combine(fx.ExchangeDir, watchFailKey)).FullName;
+        var watchPubFlags = new Dictionary<string, string>(fx.Flags) { ["mode"] = "watch", ["fallback-seconds"] = "0" };
+        using var watchRetryCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var watchRetryTask = RunAsync(watchPubFlags, r =>
+        {
+            var evDir = Path.GetDirectoryName(Path.GetDirectoryName(r)!)!;
+            var inputTxt = File.ReadAllText(Path.Combine(evDir, "input.txt"));
+            if (inputTxt == "watch一時障害テスト")
+                return fx.CommitOperationsAsync(r, "通知", new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "Watch再公開本文" } }));
+            return fx.CommitCompleteAsync(r, "quiet", "Exhaustedテスト");
+        }, watchRetryCts.Token, watchRetryDelaysMs: [50, 100]);
+
+        await Task.Delay(150);
+        fx.WriteRequest("digest-advisor", "routine", "watch-pub-1", "watch一時障害テスト");
+        var watchPubExec = await WaitForResponseStateAsync(watchPubReqDir, "execute", TimeSpan.FromSeconds(5), watchRetryCts.Token);
+        var watchPubOp = watchPubExec["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(watchPubKey, watchPubExec["started_file"]!.GetValue<string>(), watchPubOp, "native-reply");
+        File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
+        fx.WriteResult(watchPubKey, watchPubExec["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = watchPubOp, ["status"] = "prepared" });
+
+        var watchPubFin = await WaitForResponseStateAsync(watchPubReqDir, "finished", TimeSpan.FromSeconds(5), watchRetryCts.Token);
+        Expect(watchPubFin["delivery_status"]?.GetValue<string>() == "prepared",
+            "watch transient publish recovery failed: " + watchPubFin.ToJsonString());
+
+        Directory.Move(fx.Remote, movedRemote);
+        fx.WriteRequest("task-advisor", "routine", "watch-fail-1", "watch上限到達テスト");
+        var watchFailErr = await WaitForResponseStateAsync(watchFailReqDir, "error", TimeSpan.FromSeconds(5), watchRetryCts.Token);
+        Expect(watchFailErr["retryable"]?.GetValue<bool>() == true
+            && watchFailErr["watch_retries_exhausted"]?.GetValue<bool>() == true
+            && watchFailErr["retry_count"]?.GetValue<int>() == 3,
+            "expected exhausted transient error: " + watchFailErr.ToJsonString());
+
+        await Task.Delay(150);
+        watchRetryCts.Cancel();
+        var watchRetrySummary = await watchRetryTask;
+        Expect(watchRetrySummary["scans"]!.GetValue<int>() <= 12,
+            "watch kept looping after exhausting transient retries: " + watchRetrySummary.ToJsonString());
+
+        Directory.Move(movedRemote, fx.Remote);
+        var onceAfterWatch = await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "once回収"));
+        Expect(onceAfterWatch["processed"]!.GetValue<int>() == 1
+            && fx.ReadResponse(watchFailKey)["state"]?.GetValue<string>() == "finished",
+            "once scan did not recover watch-exhausted transient error");
 
         // 5. judging without turn_committed fails cleanly with interrupted_judgment (0 model launches).
         var judgEvent = "judg-interrupted";
@@ -1502,6 +1699,21 @@ static class DotExchange
 
         public async Task<string> ShowAsync(string relative) =>
             await GitProcess.RequiredAsync(Remote, "show", "main:" + relative);
+
+        public async Task<string> PushFileAsync(string relative, string content)
+        {
+            var side = Path.Combine(Root, "side-" + Guid.NewGuid().ToString("N")[..8]);
+            await GitProcess.RequiredAsync(Root, "clone", Remote, side);
+            await GitProcess.RequiredAsync(side, "config", "user.name", "peer");
+            await GitProcess.RequiredAsync(side, "config", "user.email", "peer@example.invalid");
+            var path = Path.Combine(side, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, content.Replace("\r\n", "\n", StringComparison.Ordinal), Utf8NoBom);
+            await GitProcess.RequiredAsync(side, "add", "--", relative);
+            await GitProcess.RequiredAsync(side, "commit", "-m", "side " + relative);
+            await GitProcess.RequiredAsync(side, "push", "origin", "HEAD:refs/heads/main");
+            return await GitProcess.RequiredAsync(side, "rev-parse", "HEAD");
+        }
 
         public void InstallFailOnceHook()
         {

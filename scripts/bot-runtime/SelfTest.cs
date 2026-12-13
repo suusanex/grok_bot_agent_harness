@@ -1421,14 +1421,19 @@ static class RuntimeSelfTest
         }));
         Expect(unregisteredErr.Code == "capability", "Outreach accepted unregistered capability");
         var digestPrompt = File.ReadAllText(digestPromptPath);
-        Expect(!digestPrompt.Contains("news-fetch", StringComparison.Ordinal) && !digestPrompt.Contains("END_BODY", StringComparison.Ordinal),
-            "digest prompt still exposed retired capability or legacy END_BODY format");
+        Expect(!digestPrompt.Contains("news-fetch", StringComparison.Ordinal)
+            && !digestPrompt.Contains("END_BODY", StringComparison.Ordinal)
+            && !digestPrompt.Contains("ファイル操作は必ず上記のイベント専用 worktree", StringComparison.Ordinal)
+            && !digestPrompt.Contains("参照・編集対象外", StringComparison.Ordinal),
+            "digest prompt exposed retired format or over-restricted non-worktree file/tool operations");
         Expect(digestPrompt.Contains("hatena-save", StringComparison.Ordinal)
             && digestPrompt.Contains("demo-digest", StringComparison.Ordinal)
             && digestPrompt.Contains("native-reply", StringComparison.Ordinal)
+            && digestPrompt.Contains("外部ツール、Skill、ローカル CLI", StringComparison.Ordinal)
+            && digestPrompt.Contains("native-reply は他操作と同時にまとめず", StringComparison.Ordinal)
             && digestPrompt.Contains("request-operations", StringComparison.Ordinal)
             && digestPrompt.Contains("complete", StringComparison.Ordinal),
-            "digest prompt missing capability_descriptions override, allowed capabilities, or turn commands");
+            "digest prompt missing capability_descriptions override, unrestricted external tools note, or standalone native-reply contract");
 
         flags["bot"] = "task-advisor";
         flags["event"] = "prompt-task-check";
@@ -1601,6 +1606,80 @@ static class RuntimeSelfTest
             return CommitComplete(round, "updated", "直接記録済み");
         });
         Expect(Str(directEnd, "status") == "finished", "direct-then-delegated event did not finish");
+
+        // Batching native-reply after write/read ops is rejected with decision; agent observes real result before replying.
+        flags["bot"] = "digest-advisor";
+        flags["trigger"] = "chat";
+        flags["event"] = "batch-reply-rejected";
+        var checkedAfterFail = false;
+        var stepSaveOnly = await Outreach.RunAsync("start", flags, async round =>
+        {
+            var batchErr = await ThrowsAsync(() => CommitOps(round, "未確認のまま返信を試行", new JsonArray(
+                Op("hatena-save", new JsonObject { ["url"] = "https://example.org/batch-check" }),
+                Op("native-reply", new JsonObject { ["body"] = "保存しました" }))));
+            Expect(batchErr.Code == "decision", "expected decision rejection when batching native-reply");
+            return await CommitOps(round, "先に保存のみ依頼", new JsonArray(
+                Op("hatena-save", new JsonObject { ["url"] = "https://example.org/batch-check" })));
+        });
+        Expect(stepSaveOnly["operation"]?["capability_id"]?.ToString() == "hatena-save", "expected hatena-save after batch rejection");
+        Receipt(stepSaveOnly, "failed");
+        var stepRealReply = await Outreach.RunAsync("result", flags, round =>
+        {
+            checkedAfterFail = true;
+            var work = TurnCtx(round).Workspace;
+            var resText = File.ReadAllText(Path.Combine(work, $"bots/digest-advisor/events/{Outreach.ComputeEventId(fx.Remote, "main", "digest-advisor", "batch-reply-rejected")}/result-1.json"));
+            Expect(resText.Contains("\"failed\"", StringComparison.Ordinal), "Turn 2 missing failed status before reply");
+            return CommitOps(round, "実結果を踏まえて失敗報告", new JsonArray(
+                Op("native-reply", new JsonObject { ["body"] = "保存は失敗しました。" })));
+        });
+        Expect(checkedAfterFail && stepRealReply["operation"]?["capability_id"]?.ToString() == "native-reply",
+            "failed write was not followed by result-aware reply");
+        Receipt(stepRealReply, "prepared");
+        Expect(Str(await Outreach.RunAsync("result", flags), "status") == "finished", "result-aware reply did not finish");
+
+        // Local git commit in workspace: valid memory commits are published, forbidden commits fail, empty commits finish cleanly.
+        flags["event"] = "local-commit-publish";
+        var localCommitted = await Outreach.RunAsync("start", flags, async round =>
+        {
+            var work = TurnCtx(round).Workspace;
+            var prof = Path.Combine(work, "shared", "profile.md");
+            File.WriteAllText(prof, File.ReadAllText(prof) + "\n- agent-local-commit-edit\n");
+            await GitProcess.RequiredAsync(work, "config", "user.name", "agent");
+            await GitProcess.RequiredAsync(work, "config", "user.email", "agent@example.invalid");
+            await GitProcess.RequiredAsync(work, "add", "shared/profile.md");
+            await GitProcess.RequiredAsync(work, "commit", "-m", "agent committed memory edit");
+            Expect(string.IsNullOrWhiteSpace(await GitProcess.RequiredAsync(work, "status", "--porcelain")),
+                "expected clean status after local git commit");
+            return await CommitComplete(round, "updated", "ローカルcommitした記憶を公開");
+        });
+        Expect(Str(localCommitted, "status") == "finished", "local commit memory edit did not finish");
+        Expect((await fx.ShowAsync("shared/profile.md")).Contains("agent-local-commit-edit", StringComparison.Ordinal),
+            "locally committed memory edit was dropped on publication");
+
+        flags["event"] = "local-commit-forbidden";
+        var forbiddenCommitErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
+        {
+            var work = TurnCtx(round).Workspace;
+            File.WriteAllText(Path.Combine(work, "unauthorized-commit.txt"), "bad");
+            await GitProcess.RequiredAsync(work, "config", "user.name", "agent");
+            await GitProcess.RequiredAsync(work, "config", "user.email", "agent@example.invalid");
+            await GitProcess.RequiredAsync(work, "add", "unauthorized-commit.txt");
+            await GitProcess.RequiredAsync(work, "commit", "-m", "forbidden file commit");
+            return await CommitComplete(round, "quiet", "不正ローカルcommit");
+        }));
+        Expect(forbiddenCommitErr.Code == "memory_forbidden", "unauthorized local commit was allowed");
+
+        flags["event"] = "local-commit-empty";
+        var emptyCommitFin = await Outreach.RunAsync("start", flags, async round =>
+        {
+            var work = TurnCtx(round).Workspace;
+            await GitProcess.RequiredAsync(work, "config", "user.name", "agent");
+            await GitProcess.RequiredAsync(work, "config", "user.email", "agent@example.invalid");
+            await GitProcess.RequiredAsync(work, "commit", "--allow-empty", "-m", "empty no-op commit");
+            return await CommitComplete(round, "quiet", "空commitでも変更なしなら正常終了");
+        });
+        Expect(Str(emptyCommitFin, "status") == "finished" && Str(emptyCommitFin, "outcome") == "quiet",
+            "empty local commit without file changes should finish quiet");
     }
 
     private sealed class Fixture : IAsyncDisposable
