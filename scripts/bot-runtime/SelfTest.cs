@@ -774,13 +774,25 @@ static class RuntimeSelfTest
             ["text-file"] = Path.Combine(fx.Root, "submod-input.txt")
         };
         await File.WriteAllTextAsync(flags["text-file"], "submodule test update", Utf8);
-        var updated = await Outreach.RunAsync("start", flags, round =>
+        var updated = await Outreach.RunAsync("start", flags, async round =>
         {
-            var worktree = Path.Combine(Path.GetDirectoryName(round)!, "workspace");
+            var agentRoot = Path.GetDirectoryName(round)!;
+            var eventDir = Path.GetDirectoryName(agentRoot)!;
+            var worktree = Path.Combine(agentRoot, "workspace");
             Expect(Directory.Exists(Path.Combine(worktree, "harness")), "gitlink directory should exist in worktree");
-            File.WriteAllText(Path.Combine(round, "decision.json"),
-                """{"outcome":"updated","reason":"submodule compatibility","memory_updates":[{"resource_id":"shared-profile","before":"関心: 安定","after":"関心: サブモジュール確認","sources":["intake"]}]}""", Utf8);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            var profileFile = Path.Combine(worktree, fx.Catalog.GetResource("shared-profile").RelativePath);
+            File.WriteAllText(profileFile, File.ReadAllText(profileFile, Utf8).Replace("関心: 安定", "関心: サブモジュール確認", StringComparison.Ordinal), Utf8);
+            var st = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(eventDir, "state.json"), Utf8));
+            await Outreach.CompleteAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["catalog"] = fx.CatalogPath,
+                ["data-root"] = fx.DataRoot,
+                ["event-id"] = Path.GetFileName(eventDir),
+                ["turn-token"] = JsonHelp.RequiredString(st, "turn_token"),
+                ["outcome"] = "updated",
+                ["reason"] = "submodule compatibility"
+            });
+            return new AgentRun(0, "", "", false);
         });
         Expect(updated["status"]?.ToString() == "finished", "Outreach with submodule gitlink failed");
         Expect((await fx.ShowAsync(fx.Catalog.GetResource("shared-profile").RelativePath)).Contains("関心: サブモジュール確認", StringComparison.Ordinal),
@@ -1033,41 +1045,160 @@ static class RuntimeSelfTest
             ["trigger"] = "chat",
             ["text-file"] = input
         };
-        Task<JsonObject> Start(string raw) => Outreach.RunAsync("start", flags, round =>
+
+        (string EventDir, string EventId, string TurnToken, string Workspace) TurnCtx(string round)
         {
-            File.WriteAllText(Path.Combine(round, "decision.json"), raw);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+            var agentRoot = Path.GetDirectoryName(round)!;
+            var eventDir = Path.GetDirectoryName(agentRoot)!;
+            var state = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(eventDir, "state.json")));
+            return (eventDir, Path.GetFileName(eventDir), JsonHelp.RequiredString(state, "turn_token"), Path.Combine(agentRoot, "workspace"));
+        }
+
+        async Task<AgentRun> CommitComplete(string round, string outcome, string reason, JsonObject? confirmation = null)
+        {
+            var (eventDir, eventId, token, _) = TurnCtx(round);
+            var cFlags = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["catalog"] = fx.CatalogPath,
+                ["data-root"] = fx.DataRoot,
+                ["event-id"] = eventId,
+                ["turn-token"] = token,
+                ["outcome"] = outcome,
+                ["reason"] = reason
+            };
+            if (confirmation is not null)
+            {
+                var confPath = Path.Combine(eventDir, "scratch", "conf.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(confPath)!);
+                File.WriteAllText(confPath, confirmation.ToJsonString());
+                cFlags["confirmation-file"] = confPath;
+            }
+            await Outreach.CompleteAsync(cFlags);
+            return new AgentRun(0, "", "", false);
+        }
+
+        async Task<AgentRun> CommitOps(string round, string reason, JsonArray ops, JsonObject? confirmation = null)
+        {
+            var (eventDir, eventId, token, _) = TurnCtx(round);
+            var scratch = Path.Combine(eventDir, "scratch");
+            Directory.CreateDirectory(scratch);
+            var opsPath = Path.Combine(scratch, "ops.json");
+            File.WriteAllText(opsPath, ops.ToJsonString());
+            var oFlags = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["catalog"] = fx.CatalogPath,
+                ["data-root"] = fx.DataRoot,
+                ["event-id"] = eventId,
+                ["turn-token"] = token,
+                ["reason"] = reason,
+                ["operations-file"] = opsPath
+            };
+            if (confirmation is not null)
+            {
+                var confPath = Path.Combine(scratch, "conf.json");
+                File.WriteAllText(confPath, confirmation.ToJsonString());
+                oFlags["confirmation-file"] = confPath;
+            }
+            await Outreach.RequestOperationsAsync(oFlags);
+            return new AgentRun(0, "", "", false);
+        }
+
+        Task RecordEffect(string round, string kind, JsonObject arguments, string status, string evidence)
+        {
+            var (eventDir, eventId, token, _) = TurnCtx(round);
+            var scratch = Path.Combine(eventDir, "scratch");
+            Directory.CreateDirectory(scratch);
+            var argsPath = Path.Combine(scratch, "effect-args.json");
+            File.WriteAllText(argsPath, arguments.ToJsonString());
+            return Outreach.RecordEffectAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["data-root"] = fx.DataRoot,
+                ["event-id"] = eventId,
+                ["turn-token"] = token,
+                ["kind"] = kind,
+                ["arguments-file"] = argsPath,
+                ["status"] = status,
+                ["evidence"] = evidence
+            });
+        }
+
+        JsonObject Op(string cap, JsonObject args) => new() { ["capability_id"] = cap, ["arguments"] = args };
+
+        Task<JsonObject> StartComplete(string outcome, string reason, JsonObject? confirmation = null) =>
+            Outreach.RunAsync("start", flags, round => CommitComplete(round, outcome, reason, confirmation));
+
+        Task<JsonObject> StartOp(string cap, JsonObject args, string reason = "テスト", JsonObject? confirmation = null) =>
+            Outreach.RunAsync("start", flags, round => CommitOps(round, reason, new JsonArray(Op(cap, args)), confirmation));
+
         const string profilePath = "shared/profile.md";
         var received = await Outreach.RunAsync("start", flags, async round =>
         {
             await fx.PushFileAsync(profilePath, "# profile\n別の記事への反応\n関心: 安定\n");
-            File.WriteAllText(Path.Combine(round, "decision.json"),
-                """{"outcome":"updated","reason":"本人の反応","memory_updates":[{"resource_id":"shared-profile","before":"関心: 安定","after":"今回の記事だけ見送り","sources":["intake"]}]}""");
-            return new AgentRun(0, "", "", false);
+            var wsFile = Path.Combine(TurnCtx(round).Workspace, profilePath);
+            File.WriteAllText(wsFile, File.ReadAllText(wsFile).Replace("関心: 安定", "今回の記事だけ見送り", StringComparison.Ordinal));
+            return await CommitComplete(round, "updated", "本人の反応");
         });
         Expect(received["status"]?.ToString() == "finished", "feedback was not published");
         Expect((await fx.ShowAsync(profilePath)).Contains("別の記事への反応\n今回の記事だけ見送り"), "concurrent feedback lost");
+
+        // Overlapping target edit still fails with premise_changed.
         flags["event"] = "same-target";
         var conflict = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
         {
             await fx.PushFileAsync(profilePath, "# profile\n別の記事への反応\n今回の記事だけ見送り済み\n");
-            File.WriteAllText(Path.Combine(round, "decision.json"),
-                """{"outcome":"updated","reason":"訂正","memory_updates":[{"resource_id":"shared-profile","before":"今回の記事だけ見送り","after":"変更","sources":["intake"]}]}""");
-            return new AgentRun(0, "", "", false);
+            var wsFile = Path.Combine(TurnCtx(round).Workspace, profilePath);
+            File.WriteAllText(wsFile, File.ReadAllText(wsFile).Replace("今回の記事だけ見送り", "変更", StringComparison.Ordinal));
+            return await CommitComplete(round, "updated", "訂正");
         }));
         Expect(conflict.Code == "premise_changed", "overlapping feedback changed the target");
+
+        // Generic line-hunk concurrent merge ALSO works on step > 1 and outcome == notify!
         flags["bot"] = "x-post-watcher";
         flags["trigger"] = "routine";
+        flags["event"] = "step2-notify-merge";
+        await fx.PushFileAsync(profilePath, "# profile\n見出し: 共通\n別の記事への反応\n今回の記事だけ見送り\n");
+        var step1Fetch = await StartOp("x-fetch", new JsonObject { ["kind"] = "search", ["query"] = "dotnet" }, "X検索");
+        Expect(step1Fetch["status"]?.ToString() == "execute", "step1 fetch not dispatched");
+        var step1ResFile = Path.Combine(fx.Root, "step2-merge-receipt.json");
+        File.WriteAllText(step1ResFile, new JsonObject { ["operation_id"] = step1Fetch["operation_id"]!.DeepClone(), ["status"] = "succeeded", ["body"] = "ok" }.ToJsonString());
+        var step2Notify = await Outreach.RunAsync("result", new Dictionary<string, string>(flags) { ["result-file"] = step1ResFile }, async round =>
+        {
+            await fx.PushFileAsync(profilePath, "# profile\n見出し: 並行更新\n別の記事への反応\n今回の記事だけ見送り\n");
+            var wsFile = Path.Combine(TurnCtx(round).Workspace, profilePath);
+            File.WriteAllText(wsFile, File.ReadAllText(wsFile).Replace("今回の記事だけ見送り", "関心: CLI設計", StringComparison.Ordinal));
+            return await CommitOps(round, "記事案内と興味更新",
+                new JsonArray(Op("native-reply", new JsonObject { ["body"] = "CLI設計の記事です https://example.org/cli" })));
+        });
+        Expect(step2Notify["status"]?.ToString() == "execute", "step2 notify was blocked");
+        var mergedProfileAfterNotify = await fx.ShowAsync(profilePath);
+        Expect(mergedProfileAfterNotify.Contains("見出し: 並行更新", StringComparison.Ordinal)
+            && mergedProfileAfterNotify.Contains("関心: CLI設計", StringComparison.Ordinal),
+            "step>1 notify concurrent memory merge lost updates: " + mergedProfileAfterNotify);
+
+        // Unauthorized workspace edit (role.md) throws memory_forbidden cleanly without committing.
+        flags["bot"] = "digest-advisor";
+        flags["event"] = "forbidden-edit";
+        var roleEditErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
+        {
+            var wsRole = Path.Combine(TurnCtx(round).Workspace, "bots/digest-advisor/role.md");
+            Directory.CreateDirectory(Path.GetDirectoryName(wsRole)!);
+            File.WriteAllText(wsRole, "unauthorized override");
+            return await CommitComplete(round, "quiet", "不正書換");
+        }));
+        Expect(roleEditErr.Code == "memory_forbidden", "editing role.md was permitted");
+
+        // Shared feedback from previous commits is visible inside a fresh workspace & missing history.md initializes cleanly.
+        flags["bot"] = "x-post-watcher";
+        flags["trigger"] = "routine";
+        flags["event"] = "message-1";
         var next = await Outreach.RunAsync("start", flags, round =>
         {
-            var workspace = Path.Combine(Path.GetDirectoryName(round)!, "workspace");
-            Expect(File.ReadAllText(Path.Combine(workspace, "shared/profile.md")).Contains("今回の記事だけ見送り"), "shared feedback missing");
-            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"notify","reason":"別の投稿","operation":{"capability_id":"native-reply","arguments":{"body":"新しい投稿"}}}""");
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            var workspace = TurnCtx(round).Workspace;
+            Expect(File.ReadAllText(Path.Combine(workspace, "shared/profile.md")).Contains("関心: CLI設計"), "shared feedback missing");
+            return CommitOps(round, "別の投稿", new JsonArray(Op("native-reply", new JsonObject { ["body"] = "新しい投稿" })));
         });
         Expect(next["status"]?.ToString() == "execute", "reply was not handed off");
-        var repeat = await Start("invalid");
+        var repeat = await StartComplete("quiet", "unused");
         Expect(repeat["status"]?.ToString() == "waiting" && repeat["operation"] == null, "duplicate handoff");
         await fx.PushFileAsync("other.txt", "先行変更");
         fx.InstallFailOnceHook();
@@ -1079,6 +1210,7 @@ static class RuntimeSelfTest
         var recovered = await Outreach.RunAsync("publish", flags);
         Expect(recovered["status"]?.ToString() == "finished" && recovered["operation"] == null, "recovery replayed reply");
         Expect((await fx.ShowAsync("other.txt")).Contains("先行変更"), "lost concurrent change");
+
         flags["trigger"] = "chat";
         flags["event"] = "ambiguous";
         var quote = "1番は興味があります";
@@ -1089,23 +1221,23 @@ static class RuntimeSelfTest
             ["body_sha256"] = Hashing.Sha256("新しい投稿"),
             ["source_quote"] = quote
         };
-        var acknowledge = new JsonObject { ["outcome"] = "updated", ["reason"] = "本人反応", ["confirmation"] = confirmation }.ToJsonString();
-        await Start(acknowledge);
+        await StartComplete("updated", "本人反応", confirmation);
         var historyPath = "bots/x-post-watcher/history.md";
         Expect((await GitProcess.RunAsync(fx.Remote, "cat-file", "-e", "main:" + historyPath)).Code != 0, "ambiguous reply confirmed");
         flags["reply-to"] = next["operation_id"]!.ToString();
         flags["event"] = "identified";
-        await Start(acknowledge);
+        await StartComplete("updated", "本人反応", confirmation);
         var acknowledged = await fx.ShowAsync(historyPath);
         Expect(acknowledged.Contains("## 受領確認") && acknowledged.Contains(flags["reply-to"]), "prepared reply not confirmed");
         flags["event"] = "duplicate-confirmation";
-        await Start(acknowledge);
+        await StartComplete("updated", "本人反応", confirmation);
         Expect(await fx.ShowAsync(historyPath) == acknowledged, "duplicate confirmation");
+
         flags.Remove("reply-to");
         flags["event"] = "second-notification";
         flags["trigger"] = "routine";
         var identifiedBody = "話題の投稿 https://example.org/follow-up";
-        var second = await Start("""{"outcome":"notify","reason":"新規","operation":{"capability_id":"native-reply","arguments":{"body":"話題の投稿 https://example.org/follow-up"}}}""");
+        var second = await StartOp("native-reply", new JsonObject { ["body"] = identifiedBody }, "新規");
         File.WriteAllText(flags["result-file"], new JsonObject { ["operation_id"] = second["operation_id"]!.DeepClone(), ["status"] = "prepared" }.ToJsonString());
         await Outreach.RunAsync("result", flags);
         flags["trigger"] = "chat";
@@ -1115,44 +1247,43 @@ static class RuntimeSelfTest
         confirmation["operation_id"] = second["operation_id"]!.DeepClone();
         confirmation["source_quote"] = quote;
         confirmation["body_sha256"] = Hashing.Sha256(identifiedBody);
-        await Start(new JsonObject { ["outcome"]="updated", ["reason"]="URLで対象が明確", ["confirmation"]=confirmation.DeepClone() }.ToJsonString());
+        await StartComplete("updated", "URLで対象が明確", (JsonObject)confirmation.DeepClone());
         Expect((await fx.ShowAsync(historyPath)).Contains("operation_id: " + second["operation_id"]), "unique source URL not confirmed");
+
+        // Missing history.md on remote succeeds on native-reply delivery confirmation (history created automatically).
         flags["bot"] = "task-advisor";
-        var task = await Start("""{"outcome":"operation","reason":"進捗確認","operation":{"capability_id":"notion-fetch","arguments":{"target":"課題"}}}""");
+        flags["trigger"] = "routine";
+        var task = await StartOp("notion-fetch", new JsonObject { ["target"] = "課題" }, "進捗確認");
         Expect(task["status"]?.ToString() == "execute", "missing task fetch");
         File.WriteAllText(flags["result-file"], new JsonObject { ["operation_id"] = task["operation_id"]!.DeepClone(), ["status"] = "unavailable" }.ToJsonString());
-        var end = await Outreach.RunAsync("result", flags, round =>
-        {
-            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"uncertain","reason":"進捗未確認"}""");
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        var end = await Outreach.RunAsync("result", flags, round => CommitComplete(round, "uncertain", "進捗未確認"));
         Expect(end["outcome"]?.ToString() == "uncertain", "unavailable conflated with quiet");
+
         flags["bot"] = "digest-advisor";
         flags["event"] = "missing-output";
         var missing = await ThrowsAsync(() => Outreach.RunAsync("start", flags,
             _ => Task.FromResult(new AgentRun(0, "", "", false))));
-        Expect(missing.Code == "decision" && (await Start("invalid"))["status"]?.ToString() == "decision_missing",
+        Expect(missing.Code == "decision" && (await StartComplete("quiet", "unused"))["status"]?.ToString() == "decision_missing",
             "missing output did not leave an inspectable stop");
         flags["event"] = "budget-failure";
         flags["max-turns"] = "12";
         var failed = await ThrowsAsync(() => Outreach.RunAsync("start", flags,
             _ => Task.FromResult(new AgentRun(1, "partial", "budget reached", false))));
-        Expect(failed.Code == "agent_failed" && (await Start("invalid"))["status"]?.ToString() == "agent_failed",
+        Expect(failed.Code == "agent_failed" && (await StartComplete("quiet", "unused"))["status"]?.ToString() == "agent_failed",
             "failed evaluation lost its stopped state");
         flags.Remove("max-turns");
 
-        const string reply = """{"outcome":"notify","reason":"new","operation":{"capability_id":"native-reply","arguments":{"body":"N20261128-01 https://example.org/item"}}}""";
         flags["event"] = "history-race";
         var stale = await ThrowsAsync(() => Outreach.RunAsync("start", flags, async round =>
         {
             await fx.PushFileAsync("bots/x-post-watcher/history.md", "紹介済み https://example.org/item");
-            File.WriteAllText(Path.Combine(round, "decision.json"), reply);
-            return new AgentRun(0, "", "", false);
+            return await CommitOps(round, "new", new JsonArray(Op("native-reply", new JsonObject { ["body"] = "N20261128-01 https://example.org/item" })));
         }));
         Expect(stale.Code == "premise_changed", "concurrent X history change allowed stale digest handoff");
-        await fx.PushFileAsync("bots/digest-advisor/history.md", "# history\n");
-        flags["event"] = "confirmed";
-        var sent = await Start(reply);
+
+        // Digest history.md missing initially -> created on first confirmed delivery!
+        flags["event"] = "confirmed-missing-history";
+        var sent = await StartOp("native-reply", new JsonObject { ["body"] = "N20261128-01 https://example.org/item" }, "new");
         File.WriteAllText(flags["result-file"], new JsonObject
         {
             ["operation_id"] = sent["operation_id"]!.DeepClone(),
@@ -1165,64 +1296,60 @@ static class RuntimeSelfTest
             "confirmed_at_utc:", "targets: [\"N20261128-01\",\"https://example.org/item\"]", "body_json:" })
             Expect(history.Contains(field), "confirmed history missing " + field);
 
-        flags["bot"] = "task-advisor";
-        flags["backend"] = "openclaw";
-        flags["event"] = "question-write";
-        const string question = """{"outcome":"notify","reason":"不足分を本人に確認","operation":{"capability_id":"notion-question","arguments":{"target":"課題の進捗行","question":"必要数を集めましたか？"}}}""";
-        var ask = await Start(question);
-        Expect(ask["status"]?.ToString() == "execute" && ask["operation"]?["capability_id"]?.ToString() == "notion-question",
-            "explicit question was rejected or treated as a notification");
-        Expect((await Start(question))["status"]?.ToString() == "waiting", "question handed off twice");
-        Task<JsonObject> ReadAndPublish(string change, bool requireListing) => Outreach.RunAsync("start", flags, async round =>
+        // Gateway JSON completion parser distinguishes partial output, status=ok, and ok=false errors.
+        Expect(!AgentAdapter.TryParseCompletedGatewayJson("{\"status\":\"ok\"", out _), "partial gateway json accepted");
+        Expect(!AgentAdapter.TryParseCompletedGatewayJson("{\"other\":true}", out _), "non-envelope json accepted");
+        Expect(AgentAdapter.TryParseCompletedGatewayJson("{\"status\":\"ok\",\"result\":{\"payloads\":[]}}", out var okTrue) && okTrue,
+            "valid status=ok gateway json rejected");
+        Expect(AgentAdapter.TryParseCompletedGatewayJson("{\"ok\":false,\"error\":{\"type\":\"cli_error\"}}", out var okFalse) && !okFalse,
+            "ok=false gateway error treated as success");
+
+        // openclaw-models.json agent+model resolution + persistent gateway_session_key across turns.
+        File.WriteAllText(Path.Combine(fx.DataRoot, "openclaw-models.json"), new JsonObject
         {
-            const string path = "bots/digest-advisor/history.md";
-            var content = await fx.ShowAsync(path);
-            var revision = File.ReadAllText(Path.Combine(round, "revision.txt"));
-            var requests = new (string Path, int Offset, string Expected)[]
+            ["default_agent"] = "default-bot-agent",
+            ["bots"] = new JsonObject
             {
-                (".", 0, "bots"), ("bots/digest-advisor", 0, "history.md"), ("bots/digest-advisor", 0, "history.md"),
-                ("../escape", 0, "相対パス"), ("HEAD:private", 0, "相対パス"),
-                ("missing", 0, "存在しない"), (path, -1, "0以上"), (path, int.MaxValue, "範囲外"),
-                (path, 0, "receipt-01"), (path, 0, "receipt-01")
-            };
-            int turn = 0;
-            var response = await AgentAdapter.LaunchOpenClawAsync(Path.GetDirectoryName(round)!,
-                Path.Combine(round, "prompt.md"), [profilePath], revision, null, null, (start, _) =>
+                ["digest-advisor"] = new JsonObject
                 {
-                    var message = File.ReadAllText(start.ArgumentList[^1]);
-                    if (turn == 0)
-                        Expect(!message.Contains(path) && message.Contains("初期資料") && message.Contains("再読可"),
-                            "unexpected initial Gateway prompt");
-                    else
-                        Expect(message.Contains(requests[turn - 1].Expected), "unexpected Git response: " + message);
-                    var body = turn < requests.Length
-                        ? new JsonObject { ["git_read"] = new JsonObject { ["path"] = requests[turn].Path, ["offset"] = requests[turn].Offset, ["require_listing"] = requireListing && turn == 1 } }.ToJsonString()
-                        : question;
-                    turn++;
-                    var envelope = new JsonObject { ["status"] = "ok", ["result"] = new JsonObject
-                        { ["payloads"] = new JsonArray(new JsonObject { ["text"] = body }) } };
-                    return Task.FromResult(new AgentRun(0, envelope.ToJsonString(), "", false));
+                    ["agent"] = "custom-digest-agent",
+                    ["model"] = "openai/gpt-custom"
+                }
+            }
+        }.ToJsonString());
+        flags["bot"] = "digest-advisor";
+        flags["backend"] = "openclaw";
+        flags["event"] = "session-agent-test";
+        var ocCaptureFlags = new Dictionary<string, string>(flags);
+        var firstSession = "";
+        var ocStep1 = await Outreach.RunAsync("start", ocCaptureFlags, async round =>
+        {
+            var ctx = TurnCtx(round);
+            var env = await AgentAdapter.LaunchOpenClawAsync(ctx.Workspace, Path.Combine(round, "prompt.md"),
+                $"agent:custom-digest-agent:bot-runtime:{ctx.EventId}", "custom-digest-agent", "openai/gpt-custom", 45,
+                (start, _) =>
+                {
+                    Expect(start.WorkingDirectory == ctx.Workspace
+                        && start.ArgumentList.Contains("--agent") && start.ArgumentList.Contains("custom-digest-agent")
+                        && start.ArgumentList.Contains("--model") && start.ArgumentList.Contains("openai/gpt-custom")
+                        && start.ArgumentList.Contains("--session-key"),
+                        "unexpected OpenClaw invocation args");
+                    return Task.FromResult(new AgentRun(0, "{}", "", false));
                 });
-            var reads = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(round, "gateway-read-hashes.json")));
-            Expect(response.ExitCode == 0 && turn == requests.Length + 1 && reads.Count == (requireListing ? 3 : 2) &&
-                reads.ContainsKey("bots/digest-advisor") == requireListing &&
-                reads[path]?.ToString() == Hashing.Sha256(content.Replace("\r\n", "\n")), "unlisted reread lost evidence");
-            await fx.PushFileAsync(change, content + "\n新しい紹介\n");
-            File.WriteAllText(Path.Combine(round, "decision.json"), JsonHelp.ParseObject(response.Stdout)["result"]!["payloads"]![0]!["text"]!.ToString());
-            return new AgentRun(0, "", "", false);
+            Expect(env.ExitCode == 0, "OpenClaw capture failed");
+            firstSession = Outreach.InspectEvent(fx.DataRoot, fx.Remote, "main", "digest-advisor", "session-agent-test").GatewaySessionKey!;
+            Expect(firstSession.StartsWith("agent:custom-digest-agent:bot-runtime:", StringComparison.Ordinal),
+                "unexpected gateway_session_key: " + firstSession);
+            return await CommitOps(round, "質問", new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/s" })));
         });
-        flags["event"] = "exploratory-listing";
-        var exploratory = await ReadAndPublish("bots/digest-advisor/other.md", false);
-        Expect(exploratory["status"]?.ToString() == "execute", "unrelated discovery blocked publication");
-        flags["event"] = "required-listing";
-        var staleTree = await ThrowsAsync(() => ReadAndPublish("bots/digest-advisor/new.md", true));
-        Expect(staleTree.Code == "premise_changed", "required listing change was missed");
-        flags["event"] = "stale-gateway-read";
-        var changedInput = await ThrowsAsync(() => ReadAndPublish("bots/digest-advisor/history.md", true));
-        Expect(changedInput.Code == "premise_changed", "Gateway handed off a decision after a supplied file changed");
-        flags["event"] = "ambiguous-question";
-        var ambiguous = await ThrowsAsync(() => Start("""{"outcome":"notify","reason":"最新値を読む","operation":{"capability_id":"notion-question","arguments":{"target":"進捗"}}}"""));
-        Expect(ambiguous.Code == "decision", "ambiguous read was converted to a write");
+        File.WriteAllText(flags["result-file"], new JsonObject { ["operation_id"] = ocStep1["operation_id"]!.DeepClone(), ["status"] = "succeeded" }.ToJsonString());
+        var secondSession = "";
+        await Outreach.RunAsync("result", flags, round =>
+        {
+            secondSession = Outreach.InspectEvent(fx.DataRoot, fx.Remote, "main", "digest-advisor", "session-agent-test").GatewaySessionKey!;
+            return CommitComplete(round, "quiet", "同一セッション完了");
+        });
+        Expect(firstSession == secondSession && !string.IsNullOrEmpty(firstSession), "persistent session key changed across turns");
 
         // Backend-first prompt content, capability_descriptions override, reference paths, and in-flight legacy recovery.
         flags.Remove("backend");
@@ -1233,22 +1360,22 @@ static class RuntimeSelfTest
         var unregisteredErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
         {
             digestPromptPath = Path.Combine(round, "prompt.md");
-            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"operation","reason":"旧能力","operation":{"capability_id":"news-fetch","arguments":{}}}""");
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            return CommitOps(round, "旧能力", new JsonArray(Op("news-fetch", new JsonObject())));
         }));
         Expect(unregisteredErr.Code == "capability", "Outreach accepted unregistered capability");
         var digestPrompt = File.ReadAllText(digestPromptPath);
-        Expect(!digestPrompt.Contains("news-fetch", StringComparison.Ordinal) && !digestPrompt.Contains("取得や保存は登録能力で依頼", StringComparison.Ordinal),
-            "digest prompt still exposed retired capability or legacy delegation wording");
-        Expect(digestPrompt.Contains("再読や試行はあなたが決める", StringComparison.Ordinal)
-            && digestPrompt.Contains("hatena-save", StringComparison.Ordinal)
+        Expect(!digestPrompt.Contains("news-fetch", StringComparison.Ordinal) && !digestPrompt.Contains("END_BODY", StringComparison.Ordinal),
+            "digest prompt still exposed retired capability or legacy END_BODY format");
+        Expect(digestPrompt.Contains("hatena-save", StringComparison.Ordinal)
             && digestPrompt.Contains("demo-digest", StringComparison.Ordinal)
-            && digestPrompt.Contains("native-reply", StringComparison.Ordinal),
-            "digest prompt missing task boundary, capability_descriptions override, or allowed capabilities");
+            && digestPrompt.Contains("native-reply", StringComparison.Ordinal)
+            && digestPrompt.Contains("request-operations", StringComparison.Ordinal)
+            && digestPrompt.Contains("complete", StringComparison.Ordinal),
+            "digest prompt missing capability_descriptions override, allowed capabilities, or turn commands");
 
         flags["bot"] = "task-advisor";
         flags["event"] = "prompt-task-check";
-        await Start("""{"outcome":"quiet","reason":"確認"}""");
+        await StartComplete("quiet", "確認");
         var taskPrompt = File.ReadAllText(Path.Combine(fx.DataRoot, "events", Outreach.ComputeEventId(fx.Remote, "main", "task-advisor", "prompt-task-check"), "agent", "round-1", "prompt.md"));
         Expect(taskPrompt.Contains("notion-fetch", StringComparison.Ordinal)
             && taskPrompt.Contains("代行のために他の方法を試す必要はない", StringComparison.Ordinal)
@@ -1257,7 +1384,7 @@ static class RuntimeSelfTest
 
         flags["bot"] = "x-post-watcher";
         flags["event"] = "prompt-x-check";
-        await Start("""{"outcome":"quiet","reason":"確認"}""");
+        await StartComplete("quiet", "確認");
         var xPrompt = File.ReadAllText(Path.Combine(fx.DataRoot, "events", Outreach.ComputeEventId(fx.Remote, "main", "x-post-watcher", "prompt-x-check"), "agent", "round-1", "prompt.md"));
         Expect(xPrompt.Contains("Xの投稿検索", StringComparison.Ordinal)
             && xPrompt.Contains("本人のXブックマーク読取", StringComparison.Ordinal)
@@ -1280,7 +1407,7 @@ static class RuntimeSelfTest
         Expect(digestRefs.Contains("bots/digest-advisor/introduction.md") && digestRefs.Contains("shared/evidence/note.md") && !digestRefs.Contains("shared/evidence/ignored.txt"),
             "digest ReferencePaths did not filter files/extensions accurately");
 
-        // Pre-cutover in-flight legacy operation must still complete via result + re-judgment.
+        // Pre-cutover in-flight legacy operation must still complete via result + turn-commit re-judgment.
         flags["bot"] = "digest-advisor";
         flags["event"] = "inflight-legacy-fetch";
         var inflightId = Outreach.ComputeEventId(fx.Remote, "main", "digest-advisor", "inflight-legacy-fetch");
@@ -1291,6 +1418,10 @@ static class RuntimeSelfTest
         {
             ["phase"] = "waiting",
             ["step"] = 1,
+            ["turn"] = 1,
+            ["bot_id"] = "digest-advisor",
+            ["event_id"] = inflightId,
+            ["catalog_path"] = fx.CatalogPath,
             ["trigger"] = "routine",
             ["backend"] = "openclaw",
             ["outcome"] = "operation",
@@ -1309,182 +1440,110 @@ static class RuntimeSelfTest
             ["status"] = "unavailable",
             ["body"] = "empty args"
         }.ToJsonString());
-        var round2Prompt = "";
         var recoveredInflight = await Outreach.RunAsync("result", flags, round =>
-        {
-            round2Prompt = File.ReadAllText(Path.Combine(round, "prompt.md"));
-            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"quiet","reason":"別手段で十分確認し見送り"}""");
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+            CommitComplete(round, "quiet", "別手段で十分確認し見送り"));
         Expect(recoveredInflight["status"]?.ToString() == "finished" && recoveredInflight["outcome"]?.ToString() == "quiet",
             "in-flight legacy fetch result recovery failed");
-        Expect(round2Prompt.Contains("unavailable や failed は「検索済みの候補ゼロ」ではない", StringComparison.Ordinal),
-            "step>1 re-judgment prompt missing unavailable/alternative-source guidance");
 
-        // Outreach argument validation rejects missing scoped arguments on notion-fetch and x-fetch.
+        // Argument validation rejects missing scoped arguments on notion-fetch and x-fetch.
         flags["bot"] = "task-advisor";
         flags["event"] = "outreach-notion-empty-args";
-        var notionEmptyErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
-        {
-            File.WriteAllText(Path.Combine(round, "decision.json"), """{"outcome":"operation","reason":"進捗読取","operation":{"capability_id":"notion-fetch","arguments":{}}}""");
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        }));
+        var notionEmptyErr = await ThrowsAsync(() => StartOp("notion-fetch", new JsonObject(), "進捗読取"));
         Expect(notionEmptyErr.Code == "argument_required", "Outreach accepted empty notion-fetch arguments");
 
         flags["bot"] = "x-post-watcher";
-        foreach (var (tag, rawDecision) in new (string, string)[]
+        foreach (var (tag, args) in new (string, JsonObject)[]
         {
-            ("empty", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{}}}"""),
-            ("bad-kind", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"invalid","query":"Codex"}}}"""),
-            ("search-no-query", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"search"}}}"""),
-            ("bookmarks-no-range", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"bookmarks"}}}"""),
-            ("likes-no-range", """{"outcome":"operation","reason":"読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"likes"}}}""")
+            ("empty", new JsonObject()),
+            ("bad-kind", new JsonObject { ["kind"] = "invalid", ["query"] = "Codex" }),
+            ("search-no-query", new JsonObject { ["kind"] = "search" }),
+            ("bookmarks-no-range", new JsonObject { ["kind"] = "bookmarks" }),
+            ("likes-no-range", new JsonObject { ["kind"] = "likes" })
         })
         {
             flags["event"] = "outreach-x-invalid-" + tag;
-            var err = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
-            {
-                File.WriteAllText(Path.Combine(round, "decision.json"), rawDecision);
-                return Task.FromResult(new AgentRun(0, "", "", false));
-            }));
+            var err = await ThrowsAsync(() => StartOp("x-fetch", args, "読取"));
             Expect(err.Code == "argument_required", "Outreach accepted invalid x-fetch: " + tag);
         }
 
-        foreach (var (tag, rawDecision) in new (string, string)[]
+        foreach (var (tag, args) in new (string, JsonObject)[]
         {
-            ("search", """{"outcome":"operation","reason":"検索","operation":{"capability_id":"x-fetch","arguments":{"kind":"search","query":"Codex"}}}"""),
-            ("bookmarks", """{"outcome":"operation","reason":"ブックマーク読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"bookmarks","range":"直近20件"}}}"""),
-            ("likes", """{"outcome":"operation","reason":"いいね読取","operation":{"capability_id":"x-fetch","arguments":{"kind":"likes","range":"過去3日"}}}""")
+            ("search", new JsonObject { ["kind"] = "search", ["query"] = "Codex" }),
+            ("bookmarks", new JsonObject { ["kind"] = "bookmarks", ["range"] = "直近20件" }),
+            ("likes", new JsonObject { ["kind"] = "likes", ["range"] = "過去3日" })
         })
         {
             flags["event"] = "outreach-x-valid-" + tag;
-            var validOutreach = await Outreach.RunAsync("start", flags, round =>
-            {
-                File.WriteAllText(Path.Combine(round, "decision.json"), rawDecision);
-                return Task.FromResult(new AgentRun(0, "", "", false));
-            });
+            var validOutreach = await StartOp("x-fetch", args, "読取");
             Expect(validOutreach["status"]?.ToString() == "execute" && validOutreach["operation"]?["capability_id"]?.ToString() == "x-fetch",
                 "Outreach rejected valid x-fetch: " + tag);
         }
 
-        // SI-004 & SI-005: Persist decision_invalid across all decision validation errors & enforce notion-question on Grok backend.
-        flags["bot"] = "x-post-watcher";
-        flags["event"] = "outreach-malformed-json";
-        var malformedErr = await ThrowsAsync(() => Start("{not-json"));
-        Expect(malformedErr.Code == "decision" && (await Start("unused"))["status"]?.ToString() == "decision_invalid",
-            "malformed decision JSON did not persist decision_invalid");
-        flags["reuse-decision"] = "true";
-        var malId = Outreach.ComputeEventId(fx.Remote, "main", "x-post-watcher", "outreach-malformed-json");
-        File.WriteAllText(Path.Combine(fx.DataRoot, "events", malId, "agent", "round-1", "decision.json"),
-            """{"outcome":"quiet","reason":"fixed"}""");
-        var reused = await Outreach.RunAsync("start", new Dictionary<string, string>(flags), _ => throw new InvalidOperationException("model called on reuse-decision"));
-        Expect(reused["status"]?.ToString() == "finished" && reused["outcome"]?.ToString() == "quiet",
-            "reuse-decision did not recover from decision_invalid: " + reused.ToJsonString());
-        flags.Remove("reuse-decision");
-
-        flags["event"] = "outreach-nonstring-source";
-        var nonStrErr = await ThrowsAsync(() => Start(
-            """{"outcome":"updated","reason":"x","memory_updates":[{"resource_id":"shared-profile","before":"今回の記事だけ見送り","after":"変更","sources":[123]}]}"""));
-        Expect(nonStrErr.Code == "memory_source" && (await Start("unused"))["status"]?.ToString() == "decision_invalid",
-            "MemoryDiff source failure did not persist decision_invalid");
-
-        flags["bot"] = "task-advisor";
-        flags["event"] = "outreach-grok-notion-question-missing";
-        var grokQuestionErr = await ThrowsAsync(() => Start(
-            """{"outcome":"operation","reason":"質問","operation":{"capability_id":"notion-question","arguments":{"target":"進捗"}}}"""));
-        Expect(grokQuestionErr.Code == "decision" && (await Start("unused"))["status"]?.ToString() == "decision_invalid",
-            "Grok backend accepted incomplete notion-question or did not persist decision_invalid");
-
-        // カタログと受付の両方で許可され、本文だけを渡す場合に限り追記できる。
-        const string append = """{"outcome":"operation","reason":"記録","operation":{"capability_id":"notion-append","arguments":{"body":"記録例"}}}""";
+        // Cross-path ExternalEffects dedup (direct record-effect <-> request-operations, and runtime unknown receipt <-> request-operations).
+        const string appendBody = "記録例";
         flags["trigger"] = "chat";
         flags["bot"] = "x-post-watcher";
         flags["event"] = "append-unregistered";
-        Expect((await ThrowsAsync(() => Start(append))).Code == "capability", "unregistered append accepted");
+        Expect((await ThrowsAsync(() => StartOp("notion-append", new JsonObject { ["body"] = appendBody }))).Code == "capability", "unregistered append accepted");
         flags["bot"] = "digest-advisor";
         flags["trigger"] = "routine";
         flags["event"] = "append-routine";
-        Expect((await ThrowsAsync(() => Start(append))).Code == "capability", "routine append accepted");
+        Expect((await ThrowsAsync(() => StartOp("notion-append", new JsonObject { ["body"] = appendBody }))).Code == "capability", "routine append accepted");
         flags["trigger"] = "chat";
-        flags["event"] = "append-target";
-        Expect((await ThrowsAsync(() => Start(append.Replace("\"記録例\"", "\"記録例\",\"target\":\"other\"")))).Code == "argument_required",
-            "append target override accepted");
         flags["event"] = "append-empty";
-        Expect((await ThrowsAsync(() => Start(append.Replace("記録例", " ")))).Code == "argument_required", "empty append accepted");
+        Expect((await ThrowsAsync(() => StartOp("notion-append", new JsonObject { ["body"] = " " }))).Code == "decision", "empty append accepted");
+
         flags["event"] = "append-chat";
-        var handoff = await Start(append);
-        Expect(handoff["status"]?.ToString() == "execute" && handoff["operation"]?["arguments"]?["body"]?.ToString() == "記録例",
+        var handoff = await StartOp("notion-append", new JsonObject { ["body"] = appendBody }, "記録");
+        Expect(handoff["status"]?.ToString() == "execute" && handoff["operation"]?["arguments"]?["body"]?.ToString() == appendBody,
             "chat append missing");
 
-        // 不明の追記を再依頼しても新しい操作として渡さず、独立した保存に進める。
-        const string save = """{"outcome":"operation","reason":"別記事","operation":{"capability_id":"hatena-save","arguments":{"url":"https://example.org/b"}}}""";
         flags["result-file"] = Path.Combine(fx.Root, "effect-result.json");
         void Receipt(JsonObject action, string status) => File.WriteAllText(flags["result-file"],
             new JsonObject { ["operation_id"] = action["operation_id"]!.DeepClone(), ["status"] = status }.ToJsonString());
         Receipt(handoff, "unknown");
-        var turns = 0;
-        var independent = await Outreach.RunAsync("result", flags, round =>
+        var independent = await Outreach.RunAsync("result", flags, async round =>
         {
-            var prompt = File.ReadAllText(Path.Combine(round, "prompt.md"));
-            if (++turns == 2)
-                Expect(prompt.Contains("未引渡し") && prompt.Contains("unknown") && prompt.Contains(Str(handoff, "operation_id")),
-                    "missing original unknown result");
-            File.WriteAllText(Path.Combine(round, "decision.json"), turns == 1 ? append : save);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            var dupErr = await ThrowsAsync(() => CommitOps(round, "重複試行",
+                new JsonArray(Op("notion-append", new JsonObject { ["body"] = " " + appendBody + " " }))));
+            Expect(dupErr.Code == "duplicate_effect", "unknown append allowed to queue again");
+            return await CommitOps(round, "別記事",
+                new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/b" })));
         });
-        Expect(turns == 2 && Str(independent, "operation_id").EndsWith("-3") &&
-            independent["operation"]?["capability_id"]?.ToString() == "hatena-save", "duplicate append dispatched");
-        Expect((await Start(append))["status"]?.ToString() == "waiting", "restart repeated a handoff");
+        Expect(independent["operation"]?["capability_id"]?.ToString() == "hatena-save", "independent op blocked after dedup");
         Receipt(independent, "succeeded");
-        turns = 0;
-        var finish = await Outreach.RunAsync("result", flags, round =>
+        var finish = await Outreach.RunAsync("result", flags, async round =>
         {
-            File.WriteAllText(Path.Combine(round, "decision.json"), ++turns == 1 ? save : "outcome: updated\nreason: 既存結果");
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            var saveDup = await ThrowsAsync(() => CommitOps(round, "再保存試行",
+                new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/b" }))));
+            Expect(saveDup.Code == "duplicate_effect", "succeeded hatena-save allowed to queue again");
+            return await CommitComplete(round, "updated", "既存結果");
         });
-        Expect(turns == 2 && Str(finish, "status") == "finished", "successful save repeated");
+        Expect(Str(finish, "status") == "finished", "event did not finish after dedup rejection");
 
-        // エージェント自身の追記 → 独立した保存代行 → 新しい判断で追記の重複を検出。
-        flags["event"] = "agent-effect";
-        var reported = JsonHelp.ParseObject(save);
-        reported["external_effects"] = JsonNode.Parse("""[{"kind":"notion-append","arguments":{"body":"記録例"},"status":"succeeded","evidence":"verified-01"}]""");
-        var other = await Start(reported.ToJsonString());
-        Receipt(other, "succeeded");
-        turns = 0;
-        var reportedEnd = await Outreach.RunAsync("result", flags, round =>
+        // Direct record-effect blocks both repeat record-effect AND delegated request-operations!
+        flags["event"] = "direct-then-delegated-dedup";
+        var directDedup = await Outreach.RunAsync("start", flags, async round =>
         {
-            Expect(File.ReadAllText(Path.Combine(round, "prompt.md")).Contains("verified-01"), "agent effect lost");
-            File.WriteAllText(Path.Combine(round, "decision.json"), ++turns == 1 ? append : "outcome: updated\nreason: 追記済み");
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            await RecordEffect(round, "notion-append", new JsonObject { ["body"] = appendBody }, "succeeded", "direct-verified-01");
+            var repRecordErr = await ThrowsAsync(() => RecordEffect(round, "notion-append", new JsonObject { ["body"] = appendBody }, "succeeded", "dup"));
+            Expect(repRecordErr.Code == "duplicate_effect", "duplicate record-effect succeeded");
+            var delDupErr = await ThrowsAsync(() => CommitOps(round, "重複代行",
+                new JsonArray(Op("notion-append", new JsonObject { ["body"] = appendBody }))));
+            Expect(delDupErr.Code == "duplicate_effect", "delegated request-operations bypassed direct record-effect");
+            return await CommitOps(round, "独立保存",
+                new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/c" })));
         });
-        Expect(turns == 2 && Str(reportedEnd, "status") == "finished", "agent effect repeated");
-
-        // Gateway が実行後の報告を返し、最終判断前に停止しても記録を残し、自動再実行しない。
-        flags["event"] = "agent-checkpoint";
-        flags["backend"] = "openclaw";
-        turns = 0;
-        var journal = "";
-        var interruptedEffect = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
+        Expect(directDedup["status"]?.ToString() == "execute"
+            && directDedup["operation"]?["capability_id"]?.ToString() == "hatena-save",
+            "valid op blocked after direct record-effect dedup");
+        Receipt(directDedup, "succeeded");
+        var directEnd = await Outreach.RunAsync("result", flags, round =>
         {
-            journal = Path.Combine(round, "effects.jsonl");
-            return AgentAdapter.LaunchOpenClawAsync(Path.GetDirectoryName(round)!, Path.Combine(round, "prompt.md"),
-                [profilePath], File.ReadAllText(Path.Combine(round, "revision.txt")), null, null, (_, _) =>
-                {
-                    if (++turns == 1)
-                    {
-                        var body = new JsonObject { ["external_effect"] = reported["external_effects"]![0]!.DeepClone() };
-                        var envelope = new JsonObject { ["status"] = "ok", ["result"] = new JsonObject
-                            { ["payloads"] = new JsonArray(new JsonObject { ["text"] = body.ToJsonString() }) } };
-                        return Task.FromResult(new AgentRun(0, envelope.ToJsonString(), "", false));
-                    }
-                    Expect(File.Exists(journal), "continued before recording the effect");
-                    return Task.FromResult(new AgentRun(-1, "", "interrupted", false));
-                });
-        }));
-        Expect(interruptedEffect.Code == "agent_failed" && turns == 2 &&
-            (await Start("unused"))["status"]?.ToString() == "agent_failed" &&
-            JsonHelp.ParseObject(File.ReadLines(journal).Single())["evidence"]?.ToString() == "verified-01",
-            "interrupted checkpoint lost or replayed");
+            Expect(File.ReadAllText(Path.Combine(round, "prompt.md")).Contains("direct-verified-01"), "direct effect evidence lost in Turn 2");
+            return CommitComplete(round, "updated", "直接記録済み");
+        });
+        Expect(Str(directEnd, "status") == "finished", "direct-then-delegated event did not finish");
     }
 
     private sealed class Fixture : IAsyncDisposable

@@ -45,60 +45,44 @@
 ```
 
 - `resources[].path`、`reference_files[]`、`reference_directories[].path`: リポジトリルート基準の安全な相対 POSIX パスのみ許可（`..`・絶対パス・`\`・`:` は拒否）。
-- `resources[].merge_chat_updates`（任意、既定 `false`）: `true` の資源はチャット起因の `step == 1` `updated` 公開時に `Outreach` の競合耐性マージ（`MemoryMerge`）対象になります。
+- `resources[].merge_chat_updates`（任意、既定 `false`）: `true` の資源は、`Outreach` 全ステップ・全 `outcome`（`updated`・`operation`・`notify` 等）において、`WorkspaceMemoryDiff` による非重複行ハンク単位の並行マージ対象になります。
 - `bots[].allow_dot_exchange`（任意、既定 `false`）: `true` の Bot だけを `dot-exchange` 入口が受理します。
 - `bots[].capability_descriptions`（任意）: 指定した能力の `PromptDescription` を Bot 固有文言へ上書きできます（キーは `bots[].capabilities` の部分集合に限定）。
 - `bots[].peer_bots`（任意）: `outreach == true` の通知・受領確認時に、共有する配信履歴（`bots/<peer>/history.md`、`outreach-attempts.jsonl`）の前提ハッシュ照合対象に加えます。
 
-## 判断入力と任意のGit参照
+## バックエンド作業領域と継続セッション
 
-カタログの参照資料は初期情報です。Gateway では任意の応答 `{"git_read":{"path":".","offset":0}}` で判断時のコミットを探索できます。ルートは `.`、下位のディレクトリやファイルはリポジトリ相対パス。返却は一覧または本文で、offset は UTF-16 位置（省略時0）、next は続きの位置。再読可。取得不能や位置不正は同じセッションに理由を返します。1判断256要求、個別メッセージ4 MiBの上限、本文の公開前提ハッシュ検証は維持します。一覧は通常は探索用です。一覧自体の内容や網羅性が公開の前提なら `git_read` 内に `"require_listing":true` を指定できます。直下の名前・種別を公開時に照合し、変化した場合は `premise_changed` で止めます。通常の再読では解除されません。別の手段にこの契約は適用しません。
+`Outreach` は各受付の作業用に、最新公開リビジョンをチェックアウトしたローカル Git worktree（`DATA/events/<eventId>/agent/workspace`）を用意します。OpenClaw Gateway も Grok CLI も、このワークスペースをカレントディレクトリとして通常のファイル読取・編集ツールや探索手段を直接使って調査・記憶更新を行います（旧版の本文スナップショットや `git_read` ポーリングループは使われません）。
 
-Grok CLI のツール・権限・計画機能などは実行環境の設定に従います。実行前にその環境でタスクに必要な権限と非対話実行が成立することを確認してください。Runtime は権限の上書きをしません。
+- **イベント単位の継続セッション**: `start` 時に OpenClaw には固定の `gateway_session_key`（`agent:<agentId>:bot-runtime:<eventId>`）、Grok CLI には固定の `grok_session_id`（決定的 UUIDv4）を割り当て、`result` 後の継続ターンも同じセッションのまま再開します。
+- **`openclaw-models.json` の形式**: 従来の `{"<bot-id>":"<model-id>"}` に加え、`{"default_agent":"<agent-id>","bots":{"<bot-id>":{"agent":"<agent-id>","model":"<model-id>"}}}` を解釈します。`--openclaw-agent` ＞ `BOT_OPENCLAW_AGENT` ＞ `openclaw-models.json` の `agent` ＞ `default_agent` ＞ `daily-chat` の順で解決します。
+- **編集境界と作業一時ファイル**: 判断担当が編集できるのはカタログで当該 Bot に書き込み権限（`writers`）が付与されている資源だけです。`role.md` や他 Bot 資源の改変、あるいは `workspace/` 内に一時ファイルや未追跡ファイルを残すことは許可されず、`request-operations` / `complete` 実行時に `git status --porcelain -z -uall` 検査で `memory_forbidden` を返してターン確定を拒否します。一時ファイルは `DATA/events/<eventId>/scratch` に出力します。
+
+Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の設定に従います。実行前にその環境でタスクに必要な権限と非対話実行が成立することを確認してください。Runtime は権限の上書きをしません。
 
 ## 実行入口と状態遷移
 
-### 1. Outreach 経路（`start` / `result` / `publish`）
+### 1. Outreach 経路（`start` / `result` / `publish` とターン確定 CLI）
 
-1 イベントキーごとに決定的なイベント ID（`event-<sha256>`）を割り当て、`DATA/events/<eventId>/` で排他ロック・段階管理・Git 公開を行います。
+1 イベントキーごとに決定的なイベント ID（`event-<sha256>`）を割り当て、`DATA/events/<eventId>/` で外側の `driver.lock` と短い `state.lock` を用いて排他制御・段階管理・Git 公開を行います。
 
-- **`start`**: `phase` に応じて新規受付または中断再開（`preparing` → 再試行、`ready` → 次工程、`--recover-gateway true` → `judging` 回収、`--reuse-decision true` → `decision_invalid` 再検査）を実行し、`execute` または `finished` を返します。
-- **`result`**: `waiting` 中の `operation_id` に対して実結果 JSON を保存・公開し、`native-reply` 以外なら Round 2 以降の再判断（`Think()`）へ進みます。
+- **`start`**: `phase` に応じて新規受付または中断再開（`turn_committed` → 公開完了、`preparing` → 再試行、`publishing` → 再公開、`ready` → 次工程）を実行し、`execute` または `finished` を返します。未確定のまま中断していた `judging` 状態に対してはセッション履歴をスクレイプせず、`interrupted_judgment` エラーとして返します。
+- **`result`**: `waiting` 中の `operation_id` に対して実結果 JSON を保存します。完了した操作が `native-reply` の場合は、`status`（`succeeded` / `prepared` / `failed` / `unknown` / `unavailable`）を問わず即座にバッチ全体の未公開結果（および確認済みなら `history.md`）を Git 公開して `finished` で終了し、再判断を行いません。非返信操作で後続の `pending_operations` が残っていれば、Git 公開も LLM 再起動も行わず次の `execute` を即時払い出します。キューが空になったときのみ蓄積結果を1回の Git push で公開し、同一セッションの継続ターンへ進みます。
 - **`publish`**: `publishing` で Git push に失敗した公開差分を再実行・単一再ベースラインします。
 
-#### 判断の受け渡し
+#### 判断確定コマンド（エージェントから呼び出す決定論的 CLI）
 
-Grok と Gateway の最終判断は1行1項目で受け取り、C# が正式な `decision-N.json` を組み立てます。例の本文にある引用符や改行はエスケープ不要です。
+LLM はテキスト出力の代わりに、各ターンで渡された `--turn-token` を使って以下の C# CLI コマンドを呼び出し、`state.lock` 下で明示的に外部効果記録・ターン確定を行います。
 
-```text
-outcome: notify
-reason: 前回からの変更を確認
-memory_updates: {"resource_id":"progress","before":"残り2件","after":"残り1件","sources":["intake"]}
-body:
-「作業A」が完了しました。
-残り1件です。
-END_BODY
-```
+- **`record-effect`**: エージェント自身が直接実行した外部書込み（確認済みなら `succeeded`、未確認なら `unknown`、`failed` / `unavailable`）を `state.json` の `effects` へ即座に追記します。同一効果の重複記録は `duplicate_effect` で拒否されます。
+- **`request-operations`**: `--reason` と `--operations-file`（1件以上の `[{ "capability_id", "arguments" }]` 配列）を検査し、権限外変更や既存 `effects` との重複がなければ `pending_operations` と差分マージ情報を `turn_committed` 状態へ確定します（`native-reply` は配列の末尾のみに指定可能）。
+- **`complete`**: さらなる代行なしで受付を完了するとき、`--outcome`（`quiet` / `uncertain` / `updated`）と `--reason`（任意で `--confirmation-file`）を指定して `turn_committed` 状態へ確定します。
 
-差分は1件1行で必要な数だけ指定します。`confirmation` は任意のJSONオブジェクトです。`notify` の本文は最後に置きます。`operation` では本文欄を使わず、`capability_id` と `arguments`（JSONオブジェクト）を各1行で指定します。`quiet`、`uncertain`、`updated` では操作を指定しません。
+エージェントプロセスが異常終了またはタイムアウトしても、終了前に `request-operations` / `complete` による `turn_committed` が成立していれば成果を破棄せずそのまま公開・継続します。確定前に終了コード非0またはタイムアウトした場合は `agent_failed`、確定せずに正常終了した場合は `decision_missing` として停止します。
 
-`DATA/events/<eventId>/agent/round-N/decision.json` は拡張子を維持した原文です。従来のJSONも読み、外側の `}` だけが欠けた場合は項目順を問わず補って検査します。本文の途中欠落、項目の重複、権限や差分の検査失敗は `decision_invalid` として残ります。候補なしや送達済みとは扱いません。
+#### 外部効果の重複抑止
 
-#### 外部への書込みと再判断
-
-直接使う接続や手順の事前申告は不要です。エージェント自身が書き込んだ場合は、実行後に効果・対象・確認状態・根拠を報告します。最終判断では本文より前に1件1行で指定します（従来のJSONでは `external_effects` 配列）。
-
-```text
-external_effect: {"kind":"notion-append","arguments":{"body":"記録例"},"status":"succeeded","evidence":"保存先で該当行を確認"}
-```
-
-最終判断まで作業が続く場合は実行直後に報告できます。Gateway は `{"external_effect":報告オブジェクト}` だけを応答し、ホストが同じセッションを続ける前に `agent/round-N/effects.jsonl` に保存します。直接起動では同じファイルへ報告オブジェクトを1行ずつ追記します。これは操作依頼ではありません。秘密を含めず、`succeeded`（成功確認）、`unknown`（成否不明）、`failed`（失敗確認）、`unavailable`（実行不能）を区別します。
-
-判断を受理すると、受付の `state.json` の `effects` に自己申告（agent）と代行結果（runtime）を区別して保持し、以降の判断に渡します。自己申告欄自体は公開する判断JSONから除きます。自己申告は独立した確認ではありません。代行と同じ効果には同じ種類と引数を使い、それ以外の種類も申告できます。
-
-同一受付で `succeeded` または `unknown` の書込みを再度代行しません。追記は固定先への本文、質問は対象と質問文（改行を統一し前後の空白を除く）、記事保存は絶対URLで比較します。同義の別文や別URL、別受付は検出しないため、保存先でも重複を確認します。重複時は操作IDを発行せず、`result-N.json` に `not_dispatched` / `duplicate_effect` と元の状態を残し、元の操作IDまたは申告段階を示して判断を続けます。読取りや別対象の保存は妨げません。同じ重複が3回連続したら `duplicate_limit` で自動処理を止めます。
-
-中断時は同じ受付の報告ファイル・判断原文・代行結果・保存先を照合します。最終判断の回収・再検査でも同じ段階の報告を使います。途中報告だけでは判断完了になりません。書込みから報告までの中断はホストから観測できず、記録がなくても未実行とは限りません。成否を確認できない場合は不明のまま止め、再送や別受付への入れ直しはしません。旧版にはこの記録がないため進行中の交換を終えてから更新します。
+直接実行の自己申告（`record-effect` -> `source: "agent"`）と Runtime 代行結果（`result` -> `source: "runtime"`）は同一の `state.json["effects"]` 台帳で管理します。書込み系操作（`notion-append`・`notion-question`・`hatena-save`・`native-reply` 等）について正規化キーが一致する `succeeded` または `unknown` 効果が既に記録されている場合、`record-effect` と `request-operations` の両入口で `duplicate_effect` エラーを返して重複実行を抑止します（同一バッチ内の重複も同様）。バッチ展開途中のキュー消化時にも重複が検出された場合は `not_dispatched` / `duplicate_effect` を記録してスキップします。
 
 低レベルHostの再判断では、`results.md` に操作ID・種類（`capability_id`）・要求引数・状態・結果本文をまとめます。本文が空でも、どの要求が失敗したかをたどれます。
 
@@ -108,14 +92,7 @@ Business 版 Dot 等から接続 PC サンドボックス経由で共有ディ�
 
 - 排他マーカー: Dot 側は実行前に `started-<opId>.json` を `CreateNew` で排他確保し、完了時に `result-<opId>.json` を原子保存します。ホスト側は `started-<opId>.json` がない `result-<opId>.json` を `missing_started_marker` として拒否します。
 - 重複通知防止: `native-reply` の `prepared` 公開後に投稿する場合も `delivered-<opId>.json` の `CreateNew` 排他で一度だけ投稿します。
-
-#### 保存した判断からの再開
-
-通常の監視はエラー応答を再実行しません。管理者が対象を確認し、監視を停止した上で同じホスト引数の `--mode watch` を `--mode once --recover-request <交換ディレクトリ名の小文字64桁>` に置き換えて実行します。他の依頼は走査しません。
-
-対象は `response.json` が error で、同じ受付・段階が `decision_invalid` にあるものだけです。原文、版、読取ハッシュを維持してください。当該操作の開始・結果・配送マーカーがある場合は再開しません。元のエラーを `response-invalid-N.json` に残し、モデルを起動せず同じ公開条件で検査します。前提が変わっていれば公開を止めます。原文やマーカーを削除して再投入しないでください。
-
-監視を再開し、元の会話で同じ交換先の `response.json` から続けます。既に終了した会話にホストが自動投稿することはありません。`execute` は操作待ちです。Dot に新規受付を作らせず、元の交換先の応答読取り以降の手順（開始マーカー、実結果、終了確認、投稿の排他）だけを依頼します。`finished` は再送せず、エラーなら失敗段階を確認します。
+- 中断時: `judging` で中断した場合は `interrupted_judgment` エラーとして停止し、自動再実行やチャット履歴スクレイプを行いません。`turn_committed` 済み・`preparing`・`publishing`・`ready` は `dot-exchange` の再スキャンから安全に継続できます。
 
 ### 3. 低レベル Host 経路
 

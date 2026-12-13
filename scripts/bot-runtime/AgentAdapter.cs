@@ -43,7 +43,22 @@ static class AgentAdapter
     }
 
     public static Task<AgentRun> LaunchGrokAsync(string workDirectory) =>
-        LaunchGrokAsync(workDirectory, null);
+        LaunchGrokAsync(workDirectory, null, null, null);
+
+    public static string BuildRuntimeCommand()
+    {
+        var exePath = Environment.ProcessPath;
+        var exeName = string.IsNullOrEmpty(exePath) ? "" : Path.GetFileNameWithoutExtension(exePath);
+        static string FormatArg(string path) => path.Contains(' ', StringComparison.Ordinal) ? $"\"{path}\"" : path;
+        if (!string.IsNullOrEmpty(exePath) && !string.Equals(exeName, "dotnet", StringComparison.OrdinalIgnoreCase))
+            return FormatArg(exePath);
+#pragma warning disable IL3000
+        var asmLocation = typeof(AgentAdapter).Assembly.Location;
+#pragma warning restore IL3000
+        if (!string.IsNullOrEmpty(asmLocation) && File.Exists(asmLocation))
+            return $"dotnet exec {FormatArg(asmLocation)}";
+        return $"dotnet run --file {FormatArg(Path.GetFullPath("harness/scripts/Run-BotRuntime.cs"))} --";
+    }
 
     private static ProcessStartInfo OpenClawStart(string workDirectory)
     {
@@ -67,69 +82,22 @@ static class AgentAdapter
         return start;
     }
 
-    public static async Task<string> RecoverGatewayDecisionAsync(string round)
-    {
-        var sessionPath = Path.Combine(round, "gateway-session.txt");
-        if (!File.Exists(sessionPath))
-            throw new RuntimeFailure("gateway_history", "No Gateway session recorded in " + round);
-        var key = File.ReadAllText(sessionPath).Trim();
-        var start = OpenClawStart(round);
-        var parameters = new JsonObject { ["sessionKey"] = key, ["limit"] = 2 }.ToJsonString();
-        foreach (var arg in new[] { "gateway", "call", "chat.history", "--params", parameters, "--json" })
-            start.ArgumentList.Add(arg);
-        var run = await CaptureAsync(start, TimeSpan.FromSeconds(30));
-        if (run.ExitCode != 0 || run.TimedOut)
-            throw new RuntimeFailure("gateway_history", run.Stderr);
-        var history = JsonHelp.ParseObject(run.Stdout);
-        if (history["sessionKey"]?.ToString() is string returnedKey && returnedKey != key)
-            throw new RuntimeFailure("gateway_history", "Gateway returned a different session");
-        if (history["messages"] is not JsonArray { Count: > 0 } messages || messages[^1] is not JsonObject last ||
-            last["role"]?.ToString() != "assistant" || last["stopReason"]?.ToString() is not ("stop" or "end_turn") ||
-            last["content"] is not JsonArray content)
-            throw new RuntimeFailure("gateway_history", "No completed assistant response yet for " + key);
-        var text = string.Concat(content.OfType<JsonObject>().Where(c => c["type"]?.ToString() == "text").Select(c => c["text"]?.ToString()));
-        _ = JsonHelp.RequiredString(DecisionInput.Parse(text), "outcome");
-        File.WriteAllText(Path.Combine(round, "gateway-recovered.json"), run.Stdout);
-        return text;
-    }
-
-    public static async Task<AgentRun> LaunchOpenClawAsync(string workDirectory, string promptPath, string[] paths, string revision, string? model, int? timeoutSeconds,
+    public static async Task<AgentRun> LaunchOpenClawAsync(
+        string workspaceDirectory,
+        string promptPath,
+        string sessionKey,
+        string openclawAgent,
+        string? model,
+        int? timeoutSeconds,
         Func<ProcessStartInfo, TimeSpan, Task<AgentRun>>? capture = null)
     {
-        var start = capture is null ? OpenClawStart(workDirectory) : new ProcessStartInfo();
-        var round = Path.GetDirectoryName(promptPath)!;
-        var workspace = Path.Combine(workDirectory, "workspace");
-        var snapshot = new StringBuilder();
-        var readSet = Path.Combine(round, "gateway-read-hashes.json");
-        var included = new JsonObject();
-        foreach (var path in paths)
-        {
-            var file = new FileInfo(PathSafety.Combine(workspace, path));
-            snapshot.AppendLine($"--- {path} ({file.Length} bytes) ---");
-            if (file.Length <= 64 * 1024 && snapshot.Length < 256 * 1024 && !path.StartsWith("intake/", StringComparison.Ordinal))
-            {
-                var text = File.ReadAllText(file.FullName);
-                snapshot.AppendLine(text);
-                included[path] = Hashing.Sha256(text.Replace("\r\n", "\n"));
-            }
-            else
-                snapshot.AppendLine("本文省略。");
-        }
-        File.WriteAllText(readSet, included.ToJsonString());
-        var message = $"""
-            業務ファイルの基準は {workDirectory} 。判断は指定の項目形式でこのGateway応答に返す。判断ファイルはホストが作成する。
-            {File.ReadAllText(promptPath)}
-            以下は初期資料。任意の補助として、このリポジトリの判断時点 {revision} のディレクトリ一覧・ファイル本文を参照できる。
-            この補助を使う場合の応答例：{"""{"git_read":{"path":".","offset":0}}"""}。path はリポジトリ相対（ルートは .）、offset は UTF-16 位置（省略時0）。再読可。
-            一覧は通常は探索用。一覧の内容・網羅性自体が判断の前提なら git_read に "require_listing":true を含めると、直下の名前・種別を公開時に照合する。
-            {snapshot}
-            """;
         const int maxMessageBytes = 4 * 1024 * 1024;
-        var agent = Environment.GetEnvironmentVariable("BOT_OPENCLAW_AGENT") ?? "daily-chat";
-        var key = $"agent:{agent}:outreach-{Guid.NewGuid():N}";
-        File.WriteAllText(Path.Combine(round, "gateway-session.txt"), key);
-        var gatewayPrompt = Path.Combine(round, "gateway-prompt.md");
-        foreach (var arg in new[] { "agent", "--agent", agent, "--session-key", key, "--json" })
+        var messageBytes = new FileInfo(promptPath).Length;
+        if (messageBytes > maxMessageBytes)
+            return new AgentRun(-1, "", $"Gateway message requires {messageBytes} bytes (maximum {maxMessageBytes}).", false);
+
+        var start = capture is null ? OpenClawStart(workspaceDirectory) : new ProcessStartInfo { WorkingDirectory = workspaceDirectory };
+        foreach (var arg in new[] { "agent", "--agent", openclawAgent, "--session-key", sessionKey, "--json" })
             start.ArgumentList.Add(arg);
         if (model is not null)
         {
@@ -141,92 +109,40 @@ static class AgentAdapter
             start.ArgumentList.Add("--timeout");
             start.ArgumentList.Add(timeoutSeconds.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
-        var timer = Stopwatch.StartNew();
-        var requests = 0;
         start.ArgumentList.Add("--message-file");
-        start.ArgumentList.Add(gatewayPrompt);
-        while (true)
-        {
-            var bytes = Utf8.GetByteCount(message);
-            if (bytes > maxMessageBytes)
-                return new AgentRun(-1, "", $"Gateway message requires {bytes} UTF-8 bytes (maximum {maxMessageBytes}).", false);
-            var messagePath = requests == 0 ? gatewayPrompt : Path.Combine(round, $"gateway-read-{requests}.md");
-            start.ArgumentList[^1] = messagePath;
-            File.WriteAllText(messagePath, message, Utf8);
-            var remaining = timeoutSeconds.HasValue ? TimeSpan.FromSeconds(timeoutSeconds.Value) - timer.Elapsed : Timeout.InfiniteTimeSpan;
-            if (timeoutSeconds.HasValue && remaining <= TimeSpan.Zero)
-                return new AgentRun(-1, "", "Gateway judgment budget expired; inspect " + key, true);
-            var run = await (capture ?? CaptureAsync)(start, remaining);
-            if (run.ExitCode != 0 || run.TimedOut) return run;
-            var envelope = JsonHelp.ParseObject(run.Stdout);
-            if (envelope["status"]?.ToString() != "ok" || envelope["result"]?["meta"]?["aborted"]?.GetValue<bool>() == true ||
-                envelope["result"]?["payloads"] is not JsonArray { Count: 1 } payloads ||
-                payloads[0]?["text"]?.GetValue<string>() is not string body)
-                return run;
-            JsonObject? request;
-            try { request = JsonNode.Parse(body) as JsonObject; }
-            catch (System.Text.Json.JsonException) { return run; }
-            if (request is not { Count: 1 } || (request["external_effect"] is not JsonObject && request["git_read"] is not JsonObject))
-                return run;
-            if (++requests > 256)
-                return new AgentRun(-1, run.Stdout, "Gateway judgment exceeded its request budget", false);
-            if (request["external_effect"] is JsonObject effect)
-            {
-                // 最終判断前の終了でも実行後の報告を残す。代行依頼や実行許可ではない。
-                File.AppendAllText(Path.Combine(round, "effects.jsonl"), effect.ToJsonString() + "\n", Utf8);
-                message = "外部効果の報告を記録した。既に行った操作を重ねず、同じ依頼の判断を続けてください。";
-                continue;
-            }
-            message = await GitMaterialAsync(workspace, revision, (JsonObject)request["git_read"]!, included);
-            File.WriteAllText(readSet, included.ToJsonString());
-        }
+        start.ArgumentList.Add(promptPath);
+        var deadline = timeoutSeconds.HasValue ? TimeSpan.FromSeconds(timeoutSeconds.Value + 15) : LaunchTimeout;
+        return capture is not null
+            ? await capture(start, deadline)
+            : await CaptureOpenClawAsync(start, deadline);
     }
 
-    private static async Task<string> GitMaterialAsync(string workspace, string revision, JsonObject read, JsonObject included)
+    internal static bool TryParseCompletedGatewayJson(string text, out bool isSuccess)
     {
-        if (read["path"] is not JsonValue name || !name.TryGetValue<string>(out var path) || path.Contains('\0'))
-            return "Git資料: path にリポジトリ相対パスを指定できます。";
-        var offset = 0;
-        if (read["offset"] is not null &&
-            (read["offset"] is not JsonValue value || !value.TryGetValue<int>(out offset) || offset < 0))
-            return "Git資料: offset は0以上の整数です。";
-
-        // 作業ツリーや移動し得る HEAD を辿らず、固定したコミットのオブジェクトだけを解決する。
-        if (path != ".")
+        isSuccess = false;
+        var trimmed = text.Trim();
+        if (!trimmed.StartsWith('{') || !trimmed.EndsWith('}')) return false;
+        try
         {
-            try { PathSafety.ValidateRelative(path); }
-            catch (RuntimeFailure) { return "Git資料: リポジトリ相対パスではありません。"; }
+            if (JsonNode.Parse(trimmed) is not JsonObject obj) return false;
+            if (!obj.ContainsKey("status") && !obj.ContainsKey("ok")) return false;
+            isSuccess = string.Equals(obj["status"]?.ToString(), "ok", StringComparison.Ordinal)
+                || (obj["ok"] is JsonValue okVal && okVal.TryGetValue<bool>(out var okBool) && okBool);
+            return true;
         }
-        var spec = revision + ":" + (path == "." ? "" : path);
-        var type = await GitProcess.RunAsync(workspace, "cat-file", "-t", spec);
-        if (type.Code != 0) return $"Git資料 {path}: この版に存在しないか参照できません。";
-        var tree = type.Stdout.Trim() == "tree";
-        var requireListing = false;
-        if (read["require_listing"] is not null &&
-            (read["require_listing"] is not JsonValue flag || !flag.TryGetValue<bool>(out requireListing)))
-            return "Git資料: require_listing は真偽値です。";
-        if (requireListing && !tree) return $"Git資料 {path}: 一覧の対象はディレクトリです。";
-        var result = tree
-            ? await GitProcess.ListTreeAsync(workspace, revision, path)
-            : await GitProcess.RunAsync(workspace, "cat-file", "blob", spec);
-        if (result.Code != 0) return $"Git資料 {path}: 本文を取得できません。";
-        var content = result.Stdout;
-        if (offset > content.Length || (offset < content.Length && char.IsLowSurrogate(content[offset])))
-            return $"Git資料 {path}: offset が範囲外または文字の途中です。length={content.Length}";
-        var end = offset + Math.Min(32768, content.Length - offset);
-        if (end < content.Length && char.IsHighSurrogate(content[end - 1])) end--;
-        if (!tree) included[path] = Hashing.Sha256(content.Replace("\r\n", "\n"));
-        else if (requireListing) included[path] = "tree:" + Hashing.Sha256(content);
-        return $"Git資料 {path} offset={offset} next={end} length={content.Length}\n" + content[offset..end];
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
     }
 
-    public static async Task<AgentRun> LaunchGrokAsync(string workDirectory, string? promptFile, int? maxTurns = null)
+    public static async Task<AgentRun> LaunchGrokAsync(string workDirectory, string? promptFile, string? sessionId = null, int? maxTurns = null)
     {
         var promptPath = promptFile ?? Path.Combine(workDirectory, "prompt.md");
         var runtimeId = "bot-runtime-agent-" + Guid.NewGuid().ToString("N");
         var leaderSocket = Path.Combine(Path.GetTempPath(), runtimeId + ".sock");
         var debugFile = Path.Combine(Path.GetTempPath(), runtimeId + ".log");
-        var start = GrokStartInfo(workDirectory, promptPath, leaderSocket, debugFile, maxTurns);
+        var start = GrokStartInfo(workDirectory, promptPath, leaderSocket, debugFile, sessionId, maxTurns);
         var run = await CaptureAsync(start, LaunchTimeout);
         TryDelete(leaderSocket);
         TryDelete(debugFile);
@@ -236,7 +152,11 @@ static class AgentAdapter
     }
 
     internal static ProcessStartInfo GrokStartInfo(string workDirectory, string promptPath,
-        string leaderSocket, string debugFile, int? maxTurns = null)
+        string leaderSocket, string debugFile, int? maxTurns = null) =>
+        GrokStartInfo(workDirectory, promptPath, leaderSocket, debugFile, null, maxTurns);
+
+    internal static ProcessStartInfo GrokStartInfo(string workDirectory, string promptPath,
+        string leaderSocket, string debugFile, string? sessionId, int? maxTurns)
     {
         var start = new ProcessStartInfo("grok")
         {
@@ -255,7 +175,7 @@ static class AgentAdapter
             "-m", "grok-4.7",
             "--reasoning-effort", "medium",
             "--output-format", "streaming-json",
-            "--session-id", Guid.NewGuid().ToString("D"),
+            "--session-id", string.IsNullOrWhiteSpace(sessionId) ? Guid.NewGuid().ToString("D") : sessionId,
             "--leader-socket", leaderSocket,
             "--no-alt-screen",
             "--debug-file", debugFile
@@ -362,6 +282,96 @@ static class AgentAdapter
     {
         if (!File.Exists(source)) return;
         await File.WriteAllTextAsync(destination, await File.ReadAllTextAsync(source, Utf8), Utf8);
+    }
+
+    private static async Task<AgentRun> CaptureOpenClawAsync(ProcessStartInfo start, TimeSpan deadline)
+    {
+        using var process = Process.Start(start) ?? throw new RuntimeFailure("agent_exit", "agent process did not start.");
+        var stdout = new StringBuilder();
+        var stderr = new StringBuilder();
+        using var reading = new CancellationTokenSource();
+        var jsonCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task CaptureOut()
+        {
+            var chars = new char[4096];
+            try
+            {
+                int count;
+                while ((count = await process.StandardOutput.ReadAsync(chars.AsMemory(), reading.Token)) > 0)
+                {
+                    string snapshot;
+                    lock (stdout)
+                    {
+                        stdout.Append(chars, 0, count);
+                        snapshot = stdout.ToString();
+                    }
+                    if (!jsonCompleted.Task.IsCompleted && TryParseCompletedGatewayJson(snapshot, out var ok))
+                        jsonCompleted.TrySetResult(ok);
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
+        }
+
+        async Task CaptureErr()
+        {
+            var chars = new char[4096];
+            try
+            {
+                int count;
+                while ((count = await process.StandardError.ReadAsync(chars.AsMemory(), reading.Token)) > 0)
+                    lock (stderr) stderr.Append(chars, 0, count);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
+        }
+
+        var output = Task.WhenAll(CaptureOut(), CaptureErr());
+        var timedOut = false;
+        var exitCodeFromJson = (int?)null;
+        var killedAfterJson = false;
+        using var timeout = new CancellationTokenSource(deadline);
+        var waitExit = process.WaitForExitAsync(timeout.Token);
+        var first = await Task.WhenAny(waitExit, jsonCompleted.Task);
+        if (first == jsonCompleted.Task)
+        {
+            var jsonOk = await jsonCompleted.Task;
+            exitCodeFromJson = jsonOk ? 0 : 1;
+            using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await waitExit.WaitAsync(grace.Token); }
+            catch (OperationCanceledException)
+            {
+                killedAfterJson = true;
+                try { process.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                reading.Cancel();
+            }
+        }
+        else
+        {
+            try { await waitExit; }
+            catch (OperationCanceledException)
+            {
+                timedOut = true;
+                try { process.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            }
+        }
+
+        try { await output.WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (TimeoutException)
+        {
+            if (exitCodeFromJson is null) timedOut = true;
+            reading.Cancel();
+        }
+        catch (OperationCanceledException) { }
+
+        string capturedOut, capturedError;
+        lock (stdout) capturedOut = stdout.ToString();
+        lock (stderr) capturedError = stderr.ToString();
+        var exitCode = process.HasExited ? process.ExitCode : -1;
+        if (exitCodeFromJson is int jsonExit)
+            exitCode = jsonExit != 0 || killedAfterJson ? jsonExit : exitCode;
+        else if (exitCode == 0 && TryParseCompletedGatewayJson(capturedOut, out var parsedOk) && !parsedOk)
+            exitCode = 1;
+        return new AgentRun(exitCode, capturedOut, capturedError, timedOut);
     }
 
     private static async Task<AgentRun> CaptureAsync(ProcessStartInfo start, TimeSpan deadline)

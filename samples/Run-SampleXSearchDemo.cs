@@ -42,11 +42,13 @@ try
     await GitProcess.RequiredAsync(seedWork, "remote", "add", "origin", remote);
     await GitProcess.RequiredAsync(seedWork, "push", "-u", "origin", "main");
 
-    var catalog = BotCatalog.Load(Path.Combine(seedSource, "bots", "catalog.json"));
+    var catalogPath = Path.Combine(seedSource, "bots", "catalog.json");
+    var catalog = BotCatalog.Load(catalogPath);
     const string eventKey = "routine:sample-x-advisor:2026-12-07T09:00:00+09:00";
     var eventId = Outreach.ComputeEventId(remote, "main", "sample-x-advisor", eventKey);
     var flags = new Dictionary<string, string>(StringComparer.Ordinal)
     {
+        ["catalog"] = catalogPath,
         ["data-root"] = dataRoot,
         ["remote"] = remote,
         ["branch"] = "main",
@@ -56,27 +58,35 @@ try
         ["text-file"] = inputFile
     };
 
-    // 1. Round 1: Outreach start -> x-fetch (kind="search") を返す
-    var startResult = await Outreach.RunAsync("start", flags, roundDir =>
+    // 1. Round 1: Outreach start -> x-fetch (kind="search") を request-operations で確定
+    var startResult = await Outreach.RunAsync("start", flags, async roundDir =>
     {
         var prompt = File.ReadAllText(Path.Combine(roundDir, "prompt.md"), utf8);
         Require(prompt.Contains("x-fetch", StringComparison.Ordinal), "Prompt must describe x-fetch capability.");
-        var decision = new JsonObject
+        var eventDir = Path.GetDirectoryName(Path.GetDirectoryName(roundDir)!)!;
+        var state = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(eventDir, "state.json"), utf8));
+        var opsFile = Path.Combine(eventDir, "scratch", "ops-1.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(opsFile)!);
+        var ops = new JsonArray(new JsonObject
         {
-            ["outcome"] = "operation",
-            ["reason"] = "最新の投稿実例を補うため起動元の X 検索を依頼する",
-            ["operation"] = new JsonObject
+            ["capability_id"] = "x-fetch",
+            ["arguments"] = new JsonObject
             {
-                ["capability_id"] = "x-fetch",
-                ["arguments"] = new JsonObject
-                {
-                    ["kind"] = "search",
-                    ["query"] = ".NET File-based apps min_faves:10 lang:ja"
-                }
+                ["kind"] = "search",
+                ["query"] = ".NET File-based apps min_faves:10 lang:ja"
             }
-        };
-        File.WriteAllText(Path.Combine(roundDir, "decision.json"), decision.ToJsonString(), utf8);
-        return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        File.WriteAllText(opsFile, ops.ToJsonString(), utf8);
+        await Outreach.RequestOperationsAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["catalog"] = catalogPath,
+            ["data-root"] = dataRoot,
+            ["event-id"] = eventId,
+            ["turn-token"] = JsonHelp.RequiredString(state, "turn_token"),
+            ["reason"] = "最新の投稿実例を補うため起動元の X 検索を依頼する",
+            ["operations-file"] = opsFile
+        }, catalog);
+        return new AgentRun(0, "", "", false);
     }, catalog);
 
     Require(startResult["status"]?.GetValue<string>() == "execute", "Expected execute status for x-fetch.");
@@ -95,7 +105,7 @@ try
     {
         ["result-file"] = fetchResultFile
     };
-    var round2Result = await Outreach.RunAsync("result", round2Flags, roundDir =>
+    var round2Result = await Outreach.RunAsync("result", round2Flags, async roundDir =>
     {
         var workspace = Path.Combine(Path.GetDirectoryName(roundDir)!, "workspace");
         var savedResultPath = Path.Combine(workspace, "bots", "sample-x-advisor", "events", eventId, "result-1.json");
@@ -103,28 +113,36 @@ try
         var savedResult = File.ReadAllText(savedResultPath, utf8);
         Require(savedResult.Contains("@example_dev", StringComparison.Ordinal), "Expected stub post author inside result-1.json.");
 
-        var replyDecision = new JsonObject
+        var statePath = Path.Combine(workspace, "bots", "sample-x-advisor", "state.md");
+        var updatedStateText = File.ReadAllText(statePath, utf8).Replace(
+            "- last_reviewed_topic: (none)",
+            "- last_reviewed_topic: .NET File-based apps (@example_dev)",
+            StringComparison.Ordinal);
+        File.WriteAllText(statePath, updatedStateText, utf8);
+
+        var eventDir = Path.GetDirectoryName(Path.GetDirectoryName(roundDir)!)!;
+        var state = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(eventDir, "state.json"), utf8));
+        var opsFile = Path.Combine(eventDir, "scratch", "ops-2.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(opsFile)!);
+        var ops = new JsonArray(new JsonObject
         {
-            ["outcome"] = "notify",
-            ["reason"] = "X検索結果に該当投稿が見つかったため通知し、確認済みトピックを状態へ記録する",
-            ["memory_updates"] = new JsonArray(new JsonObject
+            ["capability_id"] = "native-reply",
+            ["arguments"] = new JsonObject
             {
-                ["resource_id"] = "sample-x-state",
-                ["before"] = "- last_reviewed_topic: (none)",
-                ["after"] = "- last_reviewed_topic: .NET File-based apps (@example_dev)",
-                ["sources"] = new JsonArray("intake", "result")
-            }),
-            ["operation"] = new JsonObject
-            {
-                ["capability_id"] = "native-reply",
-                ["arguments"] = new JsonObject
-                {
-                    ["body"] = ".NET File-based apps の話題として @example_dev さんの投稿があります: https://x.com/example_dev/status/1900000000000000001"
-                }
+                ["body"] = ".NET File-based apps の話題として @example_dev さんの投稿があります: https://x.com/example_dev/status/1900000000000000001"
             }
-        };
-        File.WriteAllText(Path.Combine(roundDir, "decision.json"), replyDecision.ToJsonString(), utf8);
-        return Task.FromResult(new AgentRun(0, "", "", false));
+        });
+        File.WriteAllText(opsFile, ops.ToJsonString(), utf8);
+        await Outreach.RequestOperationsAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["catalog"] = catalogPath,
+            ["data-root"] = dataRoot,
+            ["event-id"] = eventId,
+            ["turn-token"] = JsonHelp.RequiredString(state, "turn_token"),
+            ["reason"] = "X検索結果に該当投稿が見つかったため通知し、確認済みトピックを状態へ記録する",
+            ["operations-file"] = opsFile
+        }, catalog);
+        return new AgentRun(0, "", "", false);
     }, catalog);
 
     Require(round2Result["status"]?.GetValue<string>() == "execute", "Expected execute status for native-reply.");

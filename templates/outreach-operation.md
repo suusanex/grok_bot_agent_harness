@@ -39,8 +39,8 @@ Grok Bot のチャットと定期 Routine は、同じ C# エントリポイン�
 ## オプション機能
 
 - **受領確認 (`--reply-to`)**: 後日のチャットで過去の `prepared` 返信に対する本人の受領が明確になった場合、元の `operation_id` を `--reply-to <OPERATION_ID>` として `start` に渡す。番号だけの反応から推測しない。
-- **バックエンド選択 (`--backend openclaw`)**: OpenClaw Gateway を使う場合は `start` に `--backend openclaw`（および検証時の時間上限制御に `--timeout-seconds N`）を指定する。Bot 別モデルは `DATA/openclaw-models.json`（`{"<bot-id>":"<model-id>"}`）で指定できる。Direct Grok CLI の評価予算制限には `--max-turns N` を使う。
-- **Gateway 中断時の回復 (`--recover-gateway true`)**: `judging` 等で中断し `DATA/events/<eventId>/agent/round-N/gateway-session.txt` が残っている場合、同じ `start` 引数に `--recover-gateway true` を付けて完了応答を回収できる。`decision_invalid` からの再検査には `--reuse-decision true` を使う。
+- **バックエンド選択 (`--backend openclaw`)**: OpenClaw Gateway を使う場合は `start` に `--backend openclaw`（および任意で `--openclaw-agent <id>`、検証時の時間上限制御に `--timeout-seconds N`）を指定する。Bot 別設定は `DATA/openclaw-models.json`（`{"<bot-id>":"<model-id>"}` または `{"default_agent":"...", "bots":{"<bot-id>":{"agent":"...","model":"..."}}}`）で指定できる。Direct Grok CLI の評価予算制限には `--max-turns N` を使う。
+- **イベント単位の継続セッションと判断確定**: OpenClaw Gateway / Grok CLI は対象受付専用のローカル Git worktree（`DATA/events/<eventId>/agent/workspace`）上で `role.md` や記憶を直接参照・更新し、1イベントにつき同一セッション（`gateway_session_key` / `grok_session_id`）を保ったまま Runtime CLI（`record-effect` / `request-operations` / `complete`）で各ターンを確定する。途中で中断された未確定の `judging` 状態は `interrupted_judgment` として報告される（`turn_committed` 済みの場合は `start` で公開から再開できる）。
 
 ## Business 版 Dot ファイル交換経路 (`dot-exchange`)
 
