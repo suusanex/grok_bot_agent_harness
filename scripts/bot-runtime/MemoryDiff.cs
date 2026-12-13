@@ -115,8 +115,9 @@ static class WorkspaceMemoryDiff
 
     public static string Apply(string remoteText, IReadOnlyList<LineHunkPatch> patches, bool editedTrailingNewline)
     {
-        if (patches.Count == 0) return Normalize(remoteText);
         var (remoteLines, remoteTrailing) = SplitLines(remoteText);
+        if (patches.Count == 0)
+            return JoinLines(remoteLines, editedTrailingNewline);
         if (remoteLines.Length == 0 && patches.Count == 1 && patches[0].BaseCount == 0)
             return JoinLines(patches[0].AfterLines, editedTrailingNewline);
 

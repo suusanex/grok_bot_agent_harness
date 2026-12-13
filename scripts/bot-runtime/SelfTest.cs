@@ -799,6 +799,8 @@ static class RuntimeSelfTest
             "memory update failed when repo contains submodule gitlink");
         var tree = await GitProcess.RequiredAsync(fx.Remote, "ls-tree", "main", "harness");
         Expect(tree.Contains("160000 commit ", StringComparison.Ordinal), "submodule gitlink was lost or modified: " + tree);
+        var gitReadErr = await ThrowsAsync(() => new Publisher(fx.Catalog, fx.DataRoot, fx.Remote, "main", null).TryReadOriginTextAsync("harness"));
+        Expect(gitReadErr.Code == "git", "git read failure for existing ls-tree entry returned null instead of failing");
     }
 
     private static async Task TestRemediatedBoundariesAsync()
@@ -1680,6 +1682,16 @@ static class RuntimeSelfTest
         });
         Expect(Str(emptyCommitFin, "status") == "finished" && Str(emptyCommitFin, "outcome") == "quiet",
             "empty local commit without file changes should finish quiet");
+
+        // Trailing-newline-only edit is preserved even when hunks are empty (including concurrent edits).
+        await fx.PushFileAsync("bots/digest-advisor/state.md", "# digest\n行1");
+        var (nlHunks, nlTrailing) = WorkspaceMemoryDiff.Extract("# digest\n行1", "# digest\n行1\n");
+        Expect(nlHunks.Count == 0 && nlTrailing, "expected trailing-newline-only extract");
+        Expect(WorkspaceMemoryDiff.Apply("# digest\n並行行\n行1", nlHunks, nlTrailing) == "# digest\n並行行\n行1\n",
+            "trailing-newline-only edit was discarded in WorkspaceMemoryDiff.Apply");
+        var (nlRemHunks, nlRemTrailing) = WorkspaceMemoryDiff.Extract("# digest\n行1\n", "# digest\n行1");
+        Expect(nlRemHunks.Count == 0 && !nlRemTrailing && WorkspaceMemoryDiff.Apply("# digest\n並行行\n行1\n", nlRemHunks, nlRemTrailing) == "# digest\n並行行\n行1",
+            "trailing-newline-only removal was discarded in WorkspaceMemoryDiff.Apply");
     }
 
     private sealed class Fixture : IAsyncDisposable

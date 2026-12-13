@@ -48,8 +48,15 @@ sealed class Publisher
         await EnsureCacheAsync();
         await EnsureRemoteAsync();
         await GitProcess.RequiredAsync(cache, "fetch", "origin", branch);
+        var listing = await GitProcess.RunAsync(cache, "ls-tree", "--name-only", "origin/" + branch, "--", relative);
+        if (listing.Code != 0)
+            throw new RuntimeFailure("git", "ls-tree --name-only\n" + listing.Stdout + listing.Stderr);
+        if (string.IsNullOrWhiteSpace(listing.Stdout))
+            return null;
         var result = await GitProcess.RunAsync(cache, "show", "origin/" + branch + ":" + relative);
-        return result.Code == 0 ? NormalizeText(result.Stdout) : null;
+        if (result.Code != 0)
+            throw new RuntimeFailure("git", "show " + relative + "\n" + result.Stdout + result.Stderr);
+        return NormalizeText(result.Stdout);
     }
 
     public async Task<string> SnapshotAsync()
