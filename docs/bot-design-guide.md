@@ -27,6 +27,6 @@ Bot 固有部（利用側リポジトリ）と共通機構（本ハーネス）�
 
 実モデルや実 Bot に接続する前に、まず利用側リポジトリ上で `Test-*.cs` のような File-based app を使い、以下の順で確認します。
 
-1. `Outreach.RunAsync` / `DotExchange.RunAsync` にスタブ判断・スタブ結果を与え、`decision_required` → `execute` → `result` → `finished` と記憶更新の Git 公開が通ること。
+1. `Outreach.RunAsync`（または `complete` / `request-operations` を呼び出すテスト用ランチ）にスタブ判断・スタブ結果を与え、`execute` → `result` → `finished` と記憶更新の Git 公開が通ること。
 2. 未許可能力・引数欠落・競合更新（`premise_changed`）が安全に停止すること。
 3. Business Dot 経路を使う場合は `pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange-params.json` が未解決プレースホルダなしで生成できること。

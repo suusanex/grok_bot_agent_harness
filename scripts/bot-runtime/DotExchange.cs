@@ -7,13 +7,18 @@ namespace BotRuntime;
 static class DotExchange
 {
     private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly int[] DefaultWatchRetryDelaysMs = [2000, 5000, 15000, 30000, 60000];
+
+    private readonly record struct DirectoryScanResult(DirectoryOutcome Outcome, DateTimeOffset? NextRetryAtUtc);
 
     public static async Task<JsonObject> RunAsync(
         Dictionary<string, string> flags,
         Func<string, Task<AgentRun>>? launch = null,
         CancellationToken cancellationToken = default,
-        BotCatalog? catalog = null)
+        BotCatalog? catalog = null,
+        IReadOnlyList<int>? watchRetryDelaysMs = null)
     {
+        var retryDelays = watchRetryDelaysMs ?? DefaultWatchRetryDelaysMs;
         string Need(string key) => flags.TryGetValue(key, out var s) && !string.IsNullOrWhiteSpace(s)
             ? s : throw new RuntimeFailure("usage", "Missing --" + key);
 
@@ -32,9 +37,7 @@ static class DotExchange
         var mode = flags.GetValueOrDefault("mode", "once");
         if (mode is not ("once" or "watch"))
             throw new RuntimeFailure("usage", "Expected --mode once or watch");
-        var recovery = flags.GetValueOrDefault("recover-request");
-        if (recovery != null && (mode != "once" || recovery.Length != 64 || !recovery.All(char.IsAsciiHexDigitLower)))
-            throw new RuntimeFailure("usage", "Recovery requires --mode once and a lowercase SHA256 request key");
+        var openclawAgent = flags.GetValueOrDefault("openclaw-agent");
 
         var fallbackSeconds = 300;
         if (flags.TryGetValue("fallback-seconds", out var fallbackRaw) && (!int.TryParse(fallbackRaw, out fallbackSeconds) || fallbackSeconds < 0))
@@ -85,15 +88,7 @@ static class DotExchange
 
             if (mode == "once")
             {
-                if (recovery != null)
-                {
-                    var outcome = await ProcessDirectoryAsync(catalog, PathSafety.Combine(exchangeDir, recovery),
-                        dataRoot, remote, branch, allowedBots, logPath, launch, recover: true);
-                    if (outcome != DirectoryOutcome.Processed)
-                        throw new RuntimeFailure("recovery_failed", "Cannot recover request; inspect response.json and host log");
-                    return new JsonObject { ["status"] = "ok", ["mode"] = mode, ["recovered"] = recovery };
-                }
-                var summary = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch);
+                var (summary, _) = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch, openclawAgent, isWatchMode: false, retryDelays);
                 summary["status"] = "ok";
                 summary["mode"] = "once";
                 return summary;
@@ -142,7 +137,7 @@ static class DotExchange
                     }
 
                     Interlocked.Exchange(ref dirty, 0);
-                    var scan = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch);
+                    var (scan, earliestRetryAt) = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch, openclawAgent, isWatchMode: true, retryDelays);
                     scans++;
                     totalProcessed += scan["processed"]!.GetValue<int>();
                     totalWaiting += scan["waiting"]!.GetValue<int>();
@@ -162,6 +157,18 @@ static class DotExchange
                     var waitTimeout = fallbackSeconds == 0
                         ? Timeout.InfiniteTimeSpan
                         : TimeSpan.FromSeconds(fallbackSeconds);
+                    if (earliestRetryAt.HasValue)
+                    {
+                        var retryDelay = earliestRetryAt.Value - DateTimeOffset.UtcNow;
+                        if (retryDelay <= TimeSpan.Zero)
+                        {
+                            try { await Task.Delay(10, linkedCts.Token); }
+                            catch (OperationCanceledException) { break; }
+                            continue;
+                        }
+                        if (waitTimeout == Timeout.InfiniteTimeSpan || retryDelay < waitTimeout)
+                            waitTimeout = retryDelay;
+                    }
                     if (deadline.HasValue)
                     {
                         var remaining = deadline.Value - DateTimeOffset.UtcNow;
@@ -262,7 +269,31 @@ static class DotExchange
         return bots;
     }
 
-    private static async Task<JsonObject> ScanOnceAsync(
+    private static bool IsRecoverableTransientPhase(string? phase) =>
+        phase is "publishing" or "turn_committed" or "ready" or "preparing" or "waiting";
+
+    private static bool IsTransientGitFailure(string errorCode, Outreach.EventSnapshot? snapshot) =>
+        errorCode is "publication_blocked" or "git" && IsRecoverableTransientPhase(snapshot?.Phase);
+
+    private static bool IsRetryableErrorResponse(JsonObject? response)
+    {
+        if (response is null) return false;
+        if (response["retryable"] is JsonValue rv && rv.TryGetValue<bool>(out var retryable))
+            return retryable;
+        var errorCode = JsonHelp.OptionalString(response, "error_code");
+        var phase = JsonHelp.OptionalString(response, "outreach_phase");
+        return errorCode is "publication_blocked" or "git" && IsRecoverableTransientPhase(phase);
+    }
+
+    private static bool ShouldRetryErrorResponse(JsonObject? response, bool isWatchMode)
+    {
+        if (!IsRetryableErrorResponse(response)) return false;
+        if (isWatchMode && response?["watch_retries_exhausted"] is JsonValue wv && wv.TryGetValue<bool>(out var exhausted) && exhausted)
+            return false;
+        return true;
+    }
+
+    private static async Task<(JsonObject Summary, DateTimeOffset? EarliestRetryAtUtc)> ScanOnceAsync(
         BotCatalog catalog,
         string dataRoot,
         string remote,
@@ -270,13 +301,19 @@ static class DotExchange
         string exchangeDir,
         HashSet<string> allowedBots,
         string logPath,
-        Func<string, Task<AgentRun>>? launch)
+        Func<string, Task<AgentRun>>? launch,
+        string? openclawAgent,
+        bool isWatchMode,
+        IReadOnlyList<int> watchRetryDelaysMs)
     {
         int processed = 0, waiting = 0, skipped = 0, errors = 0;
+        DateTimeOffset? earliestRetryAt = null;
         foreach (var reqDir in Directory.EnumerateDirectories(exchangeDir).OrderBy(p => p, StringComparer.Ordinal))
         {
-            var outcome = await ProcessDirectoryAsync(catalog, reqDir, dataRoot, remote, branch, allowedBots, logPath, launch);
-            switch (outcome)
+            var scan = await ProcessDirectoryAsync(catalog, reqDir, dataRoot, remote, branch, allowedBots, logPath, launch, openclawAgent, isWatchMode, watchRetryDelaysMs);
+            if (scan.NextRetryAtUtc is DateTimeOffset retryAt && (!earliestRetryAt.HasValue || retryAt < earliestRetryAt.Value))
+                earliestRetryAt = retryAt;
+            switch (scan.Outcome)
             {
                 case DirectoryOutcome.Processed: processed++; break;
                 case DirectoryOutcome.Waiting: waiting++; break;
@@ -284,18 +321,18 @@ static class DotExchange
                 case DirectoryOutcome.Error: errors++; break;
             }
         }
-        return new JsonObject
+        return (new JsonObject
         {
             ["processed"] = processed,
             ["waiting"] = waiting,
             ["skipped"] = skipped,
             ["errors"] = errors
-        };
+        }, earliestRetryAt);
     }
 
     private enum DirectoryOutcome { Processed, Waiting, Skipped, Error }
 
-    private static async Task<DirectoryOutcome> ProcessDirectoryAsync(
+    private static async Task<DirectoryScanResult> ProcessDirectoryAsync(
         BotCatalog catalog,
         string reqDir,
         string dataRoot,
@@ -304,11 +341,13 @@ static class DotExchange
         HashSet<string> allowedBots,
         string logPath,
         Func<string, Task<AgentRun>>? launch,
-        bool recover = false)
+        string? openclawAgent,
+        bool isWatchMode,
+        IReadOnlyList<int> watchRetryDelaysMs)
     {
         var reqKey = Path.GetFileName(reqDir);
         var requestPath = Path.Combine(reqDir, "request.json");
-        if (!File.Exists(requestPath)) return DirectoryOutcome.Skipped;
+        if (!File.Exists(requestPath)) return new(DirectoryOutcome.Skipped, null);
 
         var responsePath = Path.Combine(reqDir, "response.json");
         string? existingState = null;
@@ -326,12 +365,19 @@ static class DotExchange
             }
         }
 
-        if (recover)
+        if (existingState == "finished") return new(DirectoryOutcome.Skipped, null);
+        if (existingState == "error" && !ShouldRetryErrorResponse(existingResponse, isWatchMode))
+            return new(DirectoryOutcome.Skipped, null);
+        if (isWatchMode && existingState == "processing"
+            && existingResponse?["retryable"] is JsonValue retryFlag && retryFlag.TryGetValue<bool>(out var retrying) && retrying
+            && existingResponse["next_retry_at_utc"]?.GetValue<string>() is string scheduledRaw
+            && DateTimeOffset.TryParse(scheduledRaw, out var scheduledAt)
+            && DateTimeOffset.UtcNow < scheduledAt)
         {
-            if (existingState != "error" || existingResponse?["outreach_phase"]?.ToString() != "decision_invalid")
-                throw new RuntimeFailure("invalid_state", "Expected a saved decision_invalid error");
+            return new(DirectoryOutcome.Waiting, scheduledAt);
         }
-        else if (existingState is "finished" or "error") return DirectoryOutcome.Skipped;
+
+        var previousRetries = existingResponse?["retry_count"] is JsonValue rc && rc.TryGetValue<int>(out var n) && n > 0 ? n : 0;
 
         if (existingState is "execute" or "waiting" && existingResponse is not null)
         {
@@ -343,12 +389,12 @@ static class DotExchange
                 try
                 {
                     var existingResultPath = PathSafety.Combine(reqDir, existingResultFile);
-                    if (!File.Exists(existingResultPath)) return DirectoryOutcome.Waiting;
+                    if (!File.Exists(existingResultPath)) return new(DirectoryOutcome.Waiting, null);
                 }
                 catch (RuntimeFailure ex)
                 {
                     WriteError(responsePath, logPath, reqKey, "validate", ex.Code, ex.Message, null);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
                 }
             }
         }
@@ -387,48 +433,30 @@ static class DotExchange
         }
         catch (RuntimeFailure ex)
         {
-            if (recover) throw;
             WriteError(responsePath, logPath, reqKey, "validate", ex.Code, ex.Message, null);
-            return DirectoryOutcome.Error;
+            return new(DirectoryOutcome.Error, null);
         }
 
         if (!allowedBots.Contains(bot))
         {
-            if (recover) throw new RuntimeFailure("bot_not_allowed", "Bot is not permitted on dot-exchange");
             WriteError(responsePath, logPath, reqKey, "validate", "bot_not_allowed",
                 $"Bot '{bot}' is not permitted on dot-exchange.", null);
-            return DirectoryOutcome.Error;
+            return new(DirectoryOutcome.Error, null);
         }
 
         var currentStage = "validate";
         try
         {
             var snapshot = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
-            if (recover)
-            {
-                var opId = $"{snapshot.EventId}-{snapshot.Step}";
-                var round = Path.Combine(dataRoot, "events", snapshot.EventId, "agent", $"round-{snapshot.Step}");
-                if (reqKey != Hashing.Sha256(bot + "|" + eventKey) || snapshot.Phase != "decision_invalid"
-                    || existingResponse!["event_id"]?.ToString() != snapshot.EventId
-                    || existingResponse["step"]?.GetValue<int>() != snapshot.Step
-                    || File.Exists(Path.Combine(reqDir, $"started-{opId}.json"))
-                    || File.Exists(Path.Combine(reqDir, $"result-{opId}.json"))
-                    || File.Exists(Path.Combine(reqDir, $"delivered-{opId}.json"))
-                    || !File.Exists(Path.Combine(round, "decision.json"))
-                    || !File.Exists(Path.Combine(round, "revision.txt"))
-                    || !File.Exists(Path.Combine(round, "gateway-read-hashes.json")))
-                    throw new RuntimeFailure("invalid_state", "Missing evidence, mismatched event or operation already started");
-            }
             if (snapshot.Phase != "new")
             {
                 if (!string.Equals(snapshot.Trigger, trigger, StringComparison.Ordinal) ||
                     !string.Equals(snapshot.ReplyTo, replyTo, StringComparison.Ordinal) ||
                     !string.Equals(snapshot.InputText, text, StringComparison.Ordinal))
                 {
-                    if (recover) throw new RuntimeFailure("event_conflict", "Event input changed");
                     WriteError(responsePath, logPath, reqKey, "validate", "event_conflict",
                         "Event already contains a different input, trigger, or reply_to.", snapshot);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
                 }
             }
 
@@ -452,36 +480,30 @@ static class DotExchange
             };
             if (replyTo is not null) startFlags["reply-to"] = replyTo;
             if (timeoutStr is not null) startFlags["timeout-seconds"] = timeoutStr;
+            if (openclawAgent is not null) startFlags["openclaw-agent"] = openclawAgent;
 
             JsonObject response;
-            if (recover)
-            {
-                var backup = Path.Combine(reqDir, $"response-invalid-{snapshot.Step}.json");
-                if (!File.Exists(backup)) File.Copy(responsePath, backup);
-                startFlags["reuse-decision"] = "true";
-                startFlags["reuse-step"] = snapshot.Step.ToString();
-                WriteProcessing(responsePath, snapshot.EventId, "recover", snapshot.Step, null);
-                currentStage = "recover";
-                var result = await Outreach.RunAsync("start", startFlags, launch, catalog);
-                var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
-                WriteResponseAtomic(responsePath, logPath, reqKey, FromOutreachResult(result, after));
-                return DirectoryOutcome.Processed;
-            }
             switch (snapshot.Phase)
             {
                 case "finished":
                     response = BuildFinished(snapshot.EventId, snapshot.Step, snapshot.Outcome, snapshot.OperationId, snapshot.DeliveryStatus, snapshot.DeliveryReference);
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
 
                 case "duplicate_limit":
                 case "agent_failed":
                 case "decision_missing":
-                case "decision_invalid":
+                case "interrupted_judgment":
                     currentStage = "recover";
                     WriteError(responsePath, logPath, reqKey, "recover", snapshot.Phase,
                         $"Event stopped in Outreach phase '{snapshot.Phase}'.", snapshot);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
+
+                case "judging":
+                    currentStage = "recover";
+                    WriteError(responsePath, logPath, reqKey, "recover", "interrupted_judgment",
+                        "Event stopped in uncommitted Outreach judging phase.", snapshot);
+                    return new(DirectoryOutcome.Error, null);
 
                 case "waiting":
                 {
@@ -497,7 +519,7 @@ static class DotExchange
                         {
                             WriteError(responsePath, logPath, reqKey, "result", "missing_started_marker",
                                 "Cannot accept result before started marker exists: " + startedFile, snapshot);
-                            return DirectoryOutcome.Error;
+                            return new(DirectoryOutcome.Error, null);
                         }
                         currentStage = "result";
                         WriteProcessing(responsePath, snapshot.EventId, "result", snapshot.Step, opId);
@@ -505,7 +527,7 @@ static class DotExchange
                         var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
                         response = FromOutreachResult(res, after);
                         WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                        return DirectoryOutcome.Processed;
+                        return new(DirectoryOutcome.Processed, null);
                     }
 
                     if (File.Exists(startedPath))
@@ -523,7 +545,7 @@ static class DotExchange
                             ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
                         };
                         WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                        return DirectoryOutcome.Waiting;
+                        return new(DirectoryOutcome.Waiting, null);
                     }
 
                     if (existingState == "processing")
@@ -531,24 +553,25 @@ static class DotExchange
                         currentStage = "recover";
                         response = BuildExecute(snapshot.EventId, snapshot.Step, opId, snapshot.Operation);
                         WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                        return DirectoryOutcome.Processed;
+                        return new(DirectoryOutcome.Processed, null);
                     }
 
                     WriteError(responsePath, logPath, reqKey, "validate", "handoff_already_issued",
                         "Operation was already handed off for this event.", snapshot);
-                    return DirectoryOutcome.Error;
+                    return new(DirectoryOutcome.Error, null);
                 }
 
                 case "new":
                 case "preparing":
+                case "turn_committed":
                 {
-                    currentStage = "start";
-                    WriteProcessing(responsePath, snapshot.EventId, "start", snapshot.Step, null);
+                    currentStage = snapshot.Phase == "turn_committed" ? "recover" : "start";
+                    WriteProcessing(responsePath, snapshot.EventId, currentStage, snapshot.Step, snapshot.OperationId);
                     var res = await Outreach.RunAsync("start", startFlags, launch, catalog);
                     var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
                     response = FromOutreachResult(res, after);
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
                 }
 
                 case "publishing":
@@ -569,7 +592,7 @@ static class DotExchange
                         response = FromOutreachResult(pub, afterPub);
                     }
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
                 }
 
                 case "ready":
@@ -580,18 +603,7 @@ static class DotExchange
                     var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
                     response = FromOutreachResult(cont, after);
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
-                }
-
-                case "judging":
-                {
-                    currentStage = "recover";
-                    WriteProcessing(responsePath, snapshot.EventId, "recover", snapshot.Step, snapshot.OperationId);
-                    var rec = await Outreach.RunAsync("start", WithFlag(startFlags, "recover-gateway", "true"), launch, catalog);
-                    var after = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey);
-                    response = FromOutreachResult(rec, after);
-                    WriteResponseAtomic(responsePath, logPath, reqKey, response);
-                    return DirectoryOutcome.Processed;
+                    return new(DirectoryOutcome.Processed, null);
                 }
 
                 default:
@@ -600,14 +612,25 @@ static class DotExchange
         }
         catch (Exception ex)
         {
-            if (recover && currentStage == "validate") throw;
             Outreach.EventSnapshot? afterFailure = null;
             try { afterFailure = Outreach.InspectEvent(dataRoot, remote, branch, bot, eventKey); }
             catch (Exception) { }
 
             var errorCode = ex is RuntimeFailure rf ? rf.Code : "host_error";
-            WriteError(responsePath, logPath, reqKey, currentStage, errorCode, ex.Message, afterFailure);
-            return DirectoryOutcome.Error;
+            var transient = IsTransientGitFailure(errorCode, afterFailure);
+            var retryCount = transient ? previousRetries + 1 : 0;
+            if (transient && isWatchMode && previousRetries < watchRetryDelaysMs.Count && afterFailure is not null)
+            {
+                var nextRetryAt = DateTimeOffset.UtcNow.AddMilliseconds(watchRetryDelaysMs[previousRetries]);
+                WriteTransientRetryProcessing(responsePath, logPath, reqKey, afterFailure, currentStage + "_retry",
+                    errorCode, ex.Message, retryCount, nextRetryAt);
+                return new(DirectoryOutcome.Waiting, nextRetryAt);
+            }
+
+            var watchExhausted = transient && isWatchMode && previousRetries >= watchRetryDelaysMs.Count;
+            WriteError(responsePath, logPath, reqKey, currentStage, errorCode, ex.Message, afterFailure,
+                retryable: transient, retryCount: retryCount, watchRetriesExhausted: watchExhausted);
+            return new(DirectoryOutcome.Error, null);
         }
     }
 
@@ -691,6 +714,47 @@ static class DotExchange
         });
     }
 
+    private static void WriteTransientRetryProcessing(
+        string responsePath,
+        string logPath,
+        string reqKey,
+        Outreach.EventSnapshot snapshot,
+        string stage,
+        string errorCode,
+        string errorMessage,
+        int retryCount,
+        DateTimeOffset nextRetryAtUtc)
+    {
+        var json = new JsonObject
+        {
+            ["state"] = "processing",
+            ["event_id"] = snapshot.EventId,
+            ["stage"] = stage,
+            ["step"] = snapshot.Step,
+            ["operation_id"] = snapshot.OperationId is null ? null : JsonValue.Create(snapshot.OperationId),
+            ["retryable"] = true,
+            ["retry_count"] = retryCount,
+            ["last_error_code"] = errorCode,
+            ["last_error_message"] = errorMessage,
+            ["outreach_phase"] = snapshot.Phase,
+            ["next_retry_at_utc"] = nextRetryAtUtc.ToString("O"),
+            ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        WriteTextAtomic(responsePath, JsonHelp.Write(json));
+        AppendLog(logPath, new JsonObject
+        {
+            ["event"] = "directory_transient_retry",
+            ["req_key"] = reqKey,
+            ["stage"] = stage,
+            ["error_code"] = errorCode,
+            ["error_message"] = errorMessage,
+            ["outreach_phase"] = snapshot.Phase,
+            ["retry_count"] = retryCount,
+            ["next_retry_at_utc"] = nextRetryAtUtc.ToString("O"),
+            ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        });
+    }
+
     private static void WriteError(
         string responsePath,
         string logPath,
@@ -698,7 +762,10 @@ static class DotExchange
         string stage,
         string errorCode,
         string errorMessage,
-        Outreach.EventSnapshot? snapshot)
+        Outreach.EventSnapshot? snapshot,
+        bool retryable = false,
+        int retryCount = 0,
+        bool watchRetriesExhausted = false)
     {
         var json = new JsonObject
         {
@@ -706,6 +773,7 @@ static class DotExchange
             ["stage"] = stage,
             ["error_code"] = errorCode,
             ["error_message"] = errorMessage,
+            ["retryable"] = retryable,
             ["event_id"] = snapshot is null ? null : JsonValue.Create(snapshot.EventId),
             ["outreach_phase"] = snapshot is null ? null : JsonValue.Create(snapshot.Phase),
             ["step"] = snapshot is null ? null : JsonValue.Create(snapshot.Step),
@@ -713,6 +781,10 @@ static class DotExchange
             ["gateway_session_key"] = snapshot?.GatewaySessionKey is null ? null : JsonValue.Create(snapshot.GatewaySessionKey),
             ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
         };
+        if (retryCount > 0)
+            json["retry_count"] = retryCount;
+        if (watchRetriesExhausted)
+            json["watch_retries_exhausted"] = true;
         WriteTextAtomic(responsePath, JsonHelp.Write(json));
         AppendLog(logPath, new JsonObject
         {
@@ -721,6 +793,9 @@ static class DotExchange
             ["stage"] = stage,
             ["error_code"] = errorCode,
             ["error_message"] = errorMessage,
+            ["retryable"] = retryable,
+            ["retry_count"] = retryCount,
+            ["watch_retries_exhausted"] = watchRetriesExhausted,
             ["outreach_phase"] = snapshot?.Phase,
             ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
         });
@@ -742,67 +817,71 @@ static class DotExchange
 
     public static async Task SelfTestAsync()
     {
-        await TestDecisionRecoveryAsync();
+        await TestTurnProtocolValidationAndRecoveryAsync();
         await TestTaskScheduledAndChatRoundTripAsync();
         await TestDigestScheduledChatAndDeliveryAsync();
         await TestBotCapAndErrorIsolationAsync();
         await TestRecoveryAndInFlightPreservationAsync();
     }
 
-    private static async Task TestDecisionRecoveryAsync()
+    private static async Task TestTurnProtocolValidationAndRecoveryAsync()
     {
-        const string reply = "本文「引用」\"\ncapability_id: other\n{例}";
-        var fields = $"outcome: notify\r\nreason: A:B\nbody:\n{reply}\nEND_BODY";
-        Expect(DecisionInput.Parse(fields)["operation"]?["arguments"]?["body"]?.ToString() == reply, "reply altered");
-        var action = DecisionInput.Parse("outcome: operation\nreason: test\ncapability_id: notion-fetch\narguments: {\"target\":\"status\"}");
-        Expect(action["operation"]?["capability_id"]?.ToString() == "notion-fetch", "missing operation");
-        foreach (var invalid in new[]
+        await using var fx = await TestFixture.CreateAsync("protocol");
+
+        // 1. memory_forbidden leaves turn uncommitted so the agent can clean up and retry complete in the same turn.
+        const string bot = "digest-advisor", evForbidden = "forbidden-1";
+        var fKey = fx.ReqKey(bot, evForbidden);
+        fx.WriteRequest(bot, "chat", evForbidden, "記憶権限テスト");
+        await fx.ScanAsync(async r =>
         {
-            fields[..^1], fields + "\nEND_BODY", "reason: x\n" + fields, "arguments: {}\n" + fields,
-            """{"outcome":"quiet","outcome":"notify","reason":"duplicate"}""",
-            """{"outcome":"notify","reason":"conflict","operation":{"capability_id":"hatena-save","arguments":{"url":"https://example.org"}}""",
-            """{"outcome":"notify","reason":"cut","operation":{"arguments":{"body":"part""",
-            """{"outcome":"quiet","reason":"cut","memory_updates":[{}"""
-        })
-        {
-            try { DecisionInput.Parse(invalid); }
-            catch (Exception e) when (e is RuntimeFailure or System.Text.Json.JsonException) { continue; }
-            throw new InvalidOperationException("Ambiguous decision accepted");
-        }
-        await using var fx = await TestFixture.CreateAsync("saved");
-        const string bot = "digest-advisor", ev = "saved-1";
-        var key = fx.ReqKey(bot, ev);
-        var dir = Path.Combine(fx.ExchangeDir, key);
-        fx.WriteRequest(bot, "chat", ev, "追加の依頼");
-        string round = "";
-        await fx.ScanAsync(r =>
-        {
-            round = r;
-            File.WriteAllText(Path.Combine(r, "decision.json"), "{invalid");
-            File.WriteAllText(Path.Combine(r, "gateway-read-hashes.json"), "{}");
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            var workspace = Path.Combine(Path.GetDirectoryName(r)!, "workspace");
+            var junkPath = Path.Combine(workspace, "junk-in-workspace.txt");
+            File.WriteAllText(junkPath, "should not be in workspace", Utf8NoBom);
+            var err = await ThrowsAsync(() => fx.CommitCompleteAsync(r, "quiet", "不正編集テスト"));
+            Expect(err.Code == "memory_forbidden", "expected memory_forbidden for untracked file");
+            File.Delete(junkPath);
+            await fx.CommitCompleteAsync(r, "quiet", "片付け後完了");
+            return new AgentRun(0, "", "", false);
         });
-        var error = fx.ReadResponse(key);
-        Expect(error["outreach_phase"]?.ToString() == "decision_invalid", "missing error");
-        var flags = WithFlag(fx.Flags, "recover-request", key);
-        Task<AgentRun> NoLaunch(string _) => throw new InvalidOperationException("unexpected agent launch");
-        var saved = Path.Combine(round, "decision.json");
-        const string raw = """{"outcome":"notify","reason":"test","operation":{"capability_id":"native-reply","arguments":{"body":"ok"}},"memory_updates":[]""";
-        File.WriteAllText(saved, raw);
-        await fx.ScanAsync(NoLaunch);
-        var opId = error["event_id"] + "-1";
-        fx.WriteStarted(key, $"started-{opId}.json", opId, "native-reply");
-        Expect((await ThrowsAsync(() => RunAsync(flags, NoLaunch))).Code == "invalid_state", "started operation replayed");
-        File.Delete(Path.Combine(dir, $"started-{opId}.json"));
-        await RunAsync(flags, NoLaunch);
-        var handoff = fx.ReadResponse(key);
-        Expect(handoff["state"]?.ToString() == "execute" && handoff["operation_id"]?.ToString() == opId
-            && File.ReadAllText(saved) == raw && File.Exists(Path.Combine(dir, "response-invalid-1.json")), "saved decision lost");
-        Expect((await ThrowsAsync(() => RunAsync(flags, NoLaunch))).Code == "invalid_state", "handoff repeated");
-        fx.WriteStarted(key, $"started-{opId}.json", opId, "native-reply");
-        fx.WriteResult(key, $"result-{opId}.json", new JsonObject { ["operation_id"] = opId, ["status"] = "prepared" });
-        await fx.ScanAsync(NoLaunch);
-        Expect(fx.ReadResponse(key)["delivery_status"]?.ToString() == "prepared", "recovery delivery mismatch");
+        Expect(fx.ReadResponse(fKey)["state"]?.ToString() == "finished"
+            && fx.ReadResponse(fKey)["outcome"]?.ToString() == "quiet", "in-turn recovery after memory_forbidden failed");
+
+        // 2. Exiting 0 without calling complete/request-operations -> decision_missing.
+        const string evMissing = "missing-commit-1";
+        var mKey = fx.ReqKey(bot, evMissing);
+        fx.WriteRequest(bot, "routine", evMissing, "未確定終了");
+        await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
+        var mErr = fx.ReadResponse(mKey);
+        Expect(mErr["state"]?.ToString() == "error" && mErr["error_code"]?.ToString() == "decision",
+            "expected decision missing error: " + mErr.ToJsonString());
+
+        // 3. CLI wrapper timeout after turn was already committed -> still finishes cleanly.
+        const string evTimeout = "committed-then-timeout";
+        var tKey = fx.ReqKey(bot, evTimeout);
+        fx.WriteRequest(bot, "routine", evTimeout, "確定後タイムアウト");
+        await fx.ScanAsync(async r =>
+        {
+            await fx.CommitCompleteAsync(r, "quiet", "CLI完了済み");
+            return new AgentRun(-1, "", "wrapper timed out after commit", true);
+        });
+        var tDone = fx.ReadResponse(tKey);
+        Expect(tDone["state"]?.ToString() == "finished" && tDone["outcome"]?.ToString() == "quiet",
+            "committed turn lost on wrapper timeout: " + tDone.ToJsonString());
+
+        // 4. native-reply unavailable terminates directly without re-launching OpenClaw.
+        const string evReplyUnavail = "reply-unavailable";
+        var uKey = fx.ReqKey(bot, evReplyUnavail);
+        fx.WriteRequest(bot, "routine", evReplyUnavail, "返信不可テスト");
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "案内",
+            new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "案内文" } })));
+        var uExec = fx.ReadResponse(uKey);
+        var uOpId = uExec["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(uKey, uExec["started_file"]!.GetValue<string>(), uOpId, "native-reply");
+        fx.WriteResult(uKey, uExec["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = uOpId, ["status"] = "unavailable", ["detail"] = "delivery failed" });
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model re-launched after unavailable native-reply"));
+        var uDone = fx.ReadResponse(uKey);
+        Expect(uDone["state"]?.ToString() == "finished" && uDone["delivery_status"]?.ToString() == "unavailable",
+            "unavailable native-reply did not finish directly: " + uDone.ToJsonString());
     }
 
     private static async Task TestTaskScheduledAndChatRoundTripAsync()
@@ -812,12 +891,14 @@ static class DotExchange
         fx.WriteRequest("task-advisor", "routine", "sched-task-1", "プロジェクトAの定期判断");
 
         var round = 0;
-        var scan1 = await fx.ScanAsync(r =>
+        string? turn1Session = null;
+        var scan1 = await fx.ScanAsync(async r =>
         {
             round++;
-            var op = """{"outcome":"operation","reason":"進捗確認","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""";
-            File.WriteAllText(Path.Combine(r, "decision.json"), op, Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            turn1Session = fx.InspectSessionKey("task-advisor", "sched-task-1");
+            await fx.CommitOperationsAsync(r, "進捗確認",
+                new JsonArray(new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "プロジェクトA" } }));
+            return new AgentRun(0, "", "", false);
         });
         Expect(scan1["processed"]!.GetValue<int>() == 1, "task scan1 processed mismatch");
 
@@ -839,17 +920,18 @@ static class DotExchange
             ["body"] = "マイルストーン: 3/5"
         });
 
-        var scan2 = await fx.ScanAsync(r =>
+        var scan2 = await fx.ScanAsync(async r =>
         {
             round++;
+            Expect(fx.InspectSessionKey("task-advisor", "sched-task-1") == turn1Session, "session key drifted on turn 2");
             var workspace = Path.Combine(Path.GetDirectoryName(r)!, "workspace");
             var eventId = fx.EventId("task-advisor", "sched-task-1");
             var resultJson = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(workspace, $"bots/task-advisor/events/{eventId}/result-1.json")));
             Expect(resultJson["body"]?.GetValue<string>() == "マイルストーン: 3/5",
                 "round 2 did not receive fetch result");
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"notify","reason":"進捗案内","operation":{"capability_id":"native-reply","arguments":{"body":"マイルストーンが残り2件です。"}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            await fx.CommitOperationsAsync(r, "進捗案内",
+                new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "マイルストーンが残り2件です。" } }));
+            return new AgentRun(0, "", "", false);
         });
         Expect(scan2["processed"]!.GetValue<int>() == 1 && round == 2, "task scan2 failed");
 
@@ -881,14 +963,54 @@ static class DotExchange
         var scan4 = await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked on skipped"));
         Expect(scan4["skipped"]!.GetValue<int>() == 1, "finished directory was not skipped");
 
-        // Chat correction updates memory, then independent scheduled sees it and finishes quiet.
+        // Multi-operation batch queueing: 2 ops handed off sequentially with ZERO LLM call in between, then Turn 2 sees both results.
+        var batchKey = fx.ReqKey("task-advisor", "batch-task-1");
+        fx.WriteRequest("task-advisor", "routine", "batch-task-1", "2件連続取得テスト");
+        await fx.ScanAsync(async r =>
+        {
+            await fx.CommitOperationsAsync(r, "2件取得", new JsonArray(
+                new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "対象1" } },
+                new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "対象2" } }
+            ));
+            return new AgentRun(0, "", "", false);
+        });
+        var bExec1 = fx.ReadResponse(batchKey);
+        var bOp1 = bExec1["operation_id"]!.GetValue<string>();
+        Expect(bExec1["operation"]?["arguments"]?["target"]?.ToString() == "対象1", "expected op 1 target");
+        fx.WriteStarted(batchKey, bExec1["started_file"]!.GetValue<string>(), bOp1, "notion-fetch");
+        fx.WriteResult(batchKey, bExec1["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = bOp1, ["status"] = "succeeded", ["body"] = "res-1" });
+
+        // Handoff to op 2 must invoke zero LLM calls and zero Git publish.
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked between queued operations"));
+        var bExec2 = fx.ReadResponse(batchKey);
+        var bOp2 = bExec2["operation_id"]!.GetValue<string>();
+        Expect(bOp2 != bOp1 && bExec2["operation"]?["arguments"]?["target"]?.ToString() == "対象2", "expected op 2 target");
+        fx.WriteStarted(batchKey, bExec2["started_file"]!.GetValue<string>(), bOp2, "notion-fetch");
+        fx.WriteResult(batchKey, bExec2["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = bOp2, ["status"] = "succeeded", ["body"] = "res-2" });
+
+        await fx.ScanAsync(async r =>
+        {
+            var workspace = Path.Combine(Path.GetDirectoryName(r)!, "workspace");
+            var evDir = Path.Combine(workspace, $"bots/task-advisor/events/{fx.EventId("task-advisor", "batch-task-1")}");
+            Expect(File.ReadAllText(Path.Combine(evDir, "result-1.json")).Contains("res-1")
+                && File.ReadAllText(Path.Combine(evDir, "result-2.json")).Contains("res-2"),
+                "Turn 2 workspace missing batch results");
+            await fx.CommitCompleteAsync(r, "quiet", "バッチ完了");
+            return new AgentRun(0, "", "", false);
+        });
+        Expect(fx.ReadResponse(batchKey)["state"]?.ToString() == "finished", "batch event did not finish");
+
+        // Chat correction edits workspace file directly, then independent scheduled sees it and finishes quiet.
         var chatKey = fx.ReqKey("task-advisor", "chat-corr-1");
         fx.WriteRequest("task-advisor", "chat", "chat-corr-1", "マイルストーンは5件完了しました");
-        await fx.ScanAsync(r =>
+        await fx.ScanAsync(async r =>
         {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"updated","reason":"本人訂正","memory_updates":[{"resource_id":"task-progress","before":"マイルストーン: 3/5","after":"マイルストーン: 5/5","sources":["intake"]}]}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            var workspace = Path.Combine(Path.GetDirectoryName(r)!, "workspace");
+            var progressPath = Path.Combine(workspace, "bots/task-advisor/external-memory/progress.md");
+            var updated = File.ReadAllText(progressPath).Replace("マイルストーン: 3/5", "マイルストーン: 5/5", StringComparison.Ordinal);
+            File.WriteAllText(progressPath, updated, Utf8NoBom);
+            await fx.CommitCompleteAsync(r, "updated", "本人訂正");
+            return new AgentRun(0, "", "", false);
         });
         var chatResp = fx.ReadResponse(chatKey);
         Expect(chatResp["state"]?.GetValue<string>() == "finished" && chatResp["outcome"]?.GetValue<string>() == "updated", "chat update did not finish");
@@ -896,13 +1018,13 @@ static class DotExchange
 
         var sched2Key = fx.ReqKey("task-advisor", "sched-task-2");
         fx.WriteRequest("task-advisor", "routine", "sched-task-2", "次回のプロジェクトA定期判断");
-        await fx.ScanAsync(r =>
+        await fx.ScanAsync(async r =>
         {
             var workspace = Path.Combine(Path.GetDirectoryName(r)!, "workspace");
             Expect(File.ReadAllText(Path.Combine(workspace, "bots/task-advisor/external-memory/progress.md")).Contains("マイルストーン: 5/5"),
                 "subsequent scheduled run did not read updated memory");
-            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"目標到達"}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            await fx.CommitCompleteAsync(r, "quiet", "目標到達");
+            return new AgentRun(0, "", "", false);
         });
         var sched2Resp = fx.ReadResponse(sched2Key);
         Expect(sched2Resp["state"]?.GetValue<string>() == "finished"
@@ -915,22 +1037,18 @@ static class DotExchange
         await using var fx = await TestFixture.CreateAsync("digest");
         var qKey = fx.ReqKey("digest-advisor", "digest-sched-quiet");
         fx.WriteRequest("digest-advisor", "routine", "digest-sched-quiet", "朝のダイジェスト定期");
-        await fx.ScanAsync(r =>
+        await fx.ScanAsync(async r =>
         {
-            File.WriteAllText(Path.Combine(r, "decision.json"), "outcome: quiet\nreason: 候補なし", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            await fx.CommitCompleteAsync(r, "quiet", "候補なし");
+            return new AgentRun(0, "", "", false);
         });
         Expect(fx.ReadResponse(qKey)["outcome"]?.GetValue<string>() == "quiet", "digest quiet failed");
 
         // Day 1 prepared notification does not block Day 2 independent recommendation.
         var day1Key = fx.ReqKey("digest-advisor", "digest-day-1");
         fx.WriteRequest("digest-advisor", "routine", "digest-day-1", "1日目のダイジェスト定期");
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                "outcome: notify\nreason: 新着記事\nbody:\nN20261204-01 https://example.org/day1\nEND_BODY", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "新着記事",
+            new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "N20261204-01 https://example.org/day1" } })));
         var day1Op = fx.ReadResponse(day1Key)["operation_id"]!.GetValue<string>();
         fx.WriteStarted(day1Key, $"started-{day1Op}.json", day1Op, "native-reply");
         fx.WriteResult(day1Key, $"result-{day1Op}.json", new JsonObject { ["operation_id"] = day1Op, ["status"] = "prepared" });
@@ -940,55 +1058,39 @@ static class DotExchange
 
         var day2Key = fx.ReqKey("digest-advisor", "digest-day-2");
         fx.WriteRequest("digest-advisor", "routine", "digest-day-2", "2日目のダイジェスト定期");
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"notify","reason":"翌日記事","operation":{"capability_id":"native-reply","arguments":{"body":"N20261205-01 https://example.org/day2"}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "翌日記事",
+            new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "N20261205-01 https://example.org/day2" } })));
         Expect(fx.ReadResponse(day2Key)["state"]?.GetValue<string>() == "execute", "day1 prepared blocked day2");
         var day2Op = fx.ReadResponse(day2Key)["operation_id"]!.GetValue<string>();
         fx.WriteStarted(day2Key, $"started-{day2Op}.json", day2Op, "native-reply");
         fx.WriteResult(day2Key, $"result-{day2Op}.json", new JsonObject { ["operation_id"] = day2Op, ["status"] = "prepared" });
-        await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked on day2 result"));
 
         // Chat with reply_to confirms Day 1 prepared reply + runs hatena-save + native-reply with delivery_reference.
         var chatKey = fx.ReqKey("digest-advisor", "digest-chat-1");
         const string quote = "day1の記事は興味あり。保存して";
         fx.WriteRequest("digest-advisor", "chat", "digest-chat-1", quote, replyTo: day1Op);
-        await fx.ScanAsync(r =>
+        await fx.ScanAsync(async r =>
         {
             var body = "N20261204-01 https://example.org/day1";
-            var dec = new JsonObject
+            var confirmation = new JsonObject
             {
-                ["outcome"] = "operation",
-                ["reason"] = "明示的な興味ありのため保存",
-                ["confirmation"] = new JsonObject
-                {
-                    ["operation_id"] = day1Op,
-                    ["body_sha256"] = Hashing.Sha256(body),
-                    ["source_quote"] = quote
-                },
-                ["operation"] = new JsonObject
-                {
-                    ["capability_id"] = "hatena-save",
-                    ["arguments"] = new JsonObject { ["url"] = "https://example.org/day1" }
-                }
+                ["operation_id"] = day1Op,
+                ["body_sha256"] = Hashing.Sha256(body),
+                ["source_quote"] = quote
             };
-            File.WriteAllText(Path.Combine(r, "decision.json"), dec.ToJsonString(), Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            await fx.CommitOperationsAsync(r, "明示的な興味ありのため保存",
+                new JsonArray(new JsonObject { ["capability_id"] = "hatena-save", ["arguments"] = new JsonObject { ["url"] = "https://example.org/day1" } }),
+                confirmation);
+            return new AgentRun(0, "", "", false);
         });
         var saveResp = fx.ReadResponse(chatKey);
         Expect(saveResp["state"]?.GetValue<string>() == "execute" && saveResp["operation"]?["capability_id"]?.GetValue<string>() == "hatena-save", "hatena-save not handed off");
         var saveOp = saveResp["operation_id"]!.GetValue<string>();
         fx.WriteStarted(chatKey, $"started-{saveOp}.json", saveOp, "hatena-save");
         fx.WriteResult(chatKey, saveResp["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = saveOp, ["status"] = "succeeded", ["body"] = "saved" });
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"notify","reason":"保存報告","operation":{"capability_id":"native-reply","arguments":{"body":"ブックマークに保存しました。"}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "保存報告",
+            new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "ブックマークに保存しました。" } })));
         var repResp = fx.ReadResponse(chatKey);
         var repOp = repResp["operation_id"]!.GetValue<string>();
         fx.WriteStarted(chatKey, $"started-{repOp}.json", repOp, "native-reply");
@@ -998,7 +1100,7 @@ static class DotExchange
             ["status"] = "succeeded",
             ["delivery_reference"] = "dot-msg-99"
         });
-        await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked on chat reply result"));
         var chatFin = fx.ReadResponse(chatKey);
         Expect(chatFin["state"]?.GetValue<string>() == "finished"
             && chatFin["delivery_status"]?.GetValue<string>() == "confirmed"
@@ -1027,25 +1129,17 @@ static class DotExchange
         var validKey = fx.ReqKey("task-advisor", "valid-1");
         fx.WriteRequest("task-advisor", "routine", "valid-1", "正常依頼");
 
-        var scan = await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"静観"}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        var scan = await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "静観"));
         Expect(scan["errors"]!.GetValue<int>() == 2 && scan["processed"]!.GetValue<int>() == 1, "error isolation failed: " + scan.ToJsonString());
         Expect(fx.ReadResponse(xKey)["error_code"]?.GetValue<string>() == "bot_not_allowed", "expected bot_not_allowed");
         Expect(fx.ReadResponse(badKey)["error_code"]?.GetValue<string>() == "invalid_request", "expected invalid_request");
         Expect(fx.ReadResponse(validKey)["state"]?.GetValue<string>() == "finished", "valid sibling did not finish");
 
-        // Unregistered/retired capability decision from digest-advisor fails with error_code=capability without affecting siblings.
+        // Unregistered/retired capability request from digest-advisor throws capability inside turn and fails cleanly if uncommitted.
         var retiredKey = fx.ReqKey("digest-advisor", "digest-retired-fetch");
         fx.WriteRequest("digest-advisor", "routine", "digest-retired-fetch", "旧取得能力廃止確認");
-        var retiredScan = await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"operation","reason":"旧操作","operation":{"capability_id":"news-fetch","arguments":{}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        var retiredScan = await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "旧操作",
+            new JsonArray(new JsonObject { ["capability_id"] = "news-fetch", ["arguments"] = new JsonObject() })));
         Expect(retiredScan["errors"]!.GetValue<int>() == 1, "retired capability did not record error");
         var retiredResp = fx.ReadResponse(retiredKey);
         Expect(retiredResp["state"]?.GetValue<string>() == "error" && retiredResp["error_code"]?.GetValue<string>() == "capability",
@@ -1068,7 +1162,7 @@ static class DotExchange
     {
         await using var fx = await TestFixture.CreateAsync("recovery");
 
-        // 1. preparing recovery on same event and step == 1.
+        // 1. preparing recovery on same event and turn == 1 automatically without deleting response.json.
         var prepKey = fx.ReqKey("task-advisor", "prep-1");
         fx.WriteRequest("task-advisor", "routine", "prep-1", "準備中断テスト");
         var movedRemote = fx.Remote + ".offline";
@@ -1076,16 +1170,13 @@ static class DotExchange
         var prepScan = await fx.ScanAsync(_ => throw new InvalidOperationException("model called while remote offline"));
         Expect(prepScan["errors"]!.GetValue<int>() == 1, "expected error during offline SnapshotAsync");
         var prepErr = fx.ReadResponse(prepKey);
-        Expect(prepErr["state"]?.GetValue<string>() == "error" && prepErr["outreach_phase"]?.GetValue<string>() == "preparing",
-            "expected preparing phase recorded: " + prepErr.ToJsonString());
+        Expect(prepErr["state"]?.GetValue<string>() == "error"
+            && prepErr["outreach_phase"]?.GetValue<string>() == "preparing"
+            && prepErr["retryable"]?.GetValue<bool>() == true,
+            "expected retryable preparing error recorded: " + prepErr.ToJsonString());
         Directory.Move(movedRemote, fx.Remote);
-        File.Delete(Path.Combine(fx.ExchangeDir, prepKey, "response.json"));
-        var prepRecover = await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"回復成功"}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
-        Expect(prepRecover["processed"]!.GetValue<int>() == 1, "preparing recovery did not run");
+        var prepRecover = await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "回復成功"));
+        Expect(prepRecover["processed"]!.GetValue<int>() == 1, "preparing automatic recovery did not run");
         var prepDone = fx.ReadResponse(prepKey);
         Expect(prepDone["state"]?.GetValue<string>() == "finished" && prepDone["step"]!.GetValue<int>() == 1,
             "preparing recovery incremented step or did not finish");
@@ -1104,12 +1195,8 @@ static class DotExchange
             ["backend"] = "openclaw",
             ["trigger"] = "routine",
             ["text-file"] = crashInput
-        }, r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"operation","reason":"取得","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        }, r => fx.CommitOperationsAsync(r, "取得",
+            new JsonArray(new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "プロジェクトA" } })));
 
         var ownerKey = fx.ReqKey("task-advisor", crashEvent);
         fx.WriteRequest("task-advisor", "routine", crashEvent, "待ち中クラッシュ");
@@ -1138,11 +1225,7 @@ static class DotExchange
             "expected state=waiting with null operation: " + waitResp.ToJsonString());
 
         fx.WriteResult(ownerKey, $"result-{opCrash}.json", new JsonObject { ["operation_id"] = opCrash, ["status"] = "succeeded", ["body"] = "real-notion-data" });
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"実結果で確認完了"}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "実結果で確認完了"));
         var recoveredFinal = fx.ReadResponse(ownerKey);
         Expect(recoveredFinal["state"]?.GetValue<string>() == "finished" && recoveredFinal["outcome"]?.GetValue<string>() == "quiet",
             "in-flight real result was not accepted after waiting recovery");
@@ -1150,69 +1233,121 @@ static class DotExchange
         // Owner-written status="unknown" publishes unknown cleanly.
         var unkKey = fx.ReqKey("task-advisor", "unk-op-1");
         fx.WriteRequest("task-advisor", "routine", "unk-op-1", "不明テスト");
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"operation","reason":"質問","operation":{"capability_id":"notion-question","arguments":{"target":"課題欄","question":"完了しましたか"}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "質問",
+            new JsonArray(new JsonObject { ["capability_id"] = "notion-question", ["arguments"] = new JsonObject { ["target"] = "課題欄", ["question"] = "完了しましたか" } })));
         var unkOp = fx.ReadResponse(unkKey)["operation_id"]!.GetValue<string>();
         fx.WriteStarted(unkKey, $"started-{unkOp}.json", unkOp, "notion-question");
         fx.WriteResult(unkKey, $"result-{unkOp}.json", new JsonObject { ["operation_id"] = unkOp, ["status"] = "unknown", ["body"] = "timed out" });
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"uncertain","reason":"質問結果不明"}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "uncertain", "質問結果不明"));
         Expect(fx.ReadResponse(unkKey)["outcome"]?.GetValue<string>() == "uncertain", "unknown result did not finish uncertain");
 
-        // 4. publishing fail-once recovery (for both native-reply -> finished and notion-fetch -> round 2).
+        // 4. publishing fail-once automatic recovery (without deleting response.json) vs semantic premise_changed stop.
         fx.InstallFailOnceHook();
         var pubReplyKey = fx.ReqKey("digest-advisor", "pub-reply-1");
         fx.WriteRequest("digest-advisor", "routine", "pub-reply-1", "公開リトライテスト");
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"notify","reason":"テスト","operation":{"capability_id":"native-reply","arguments":{"body":"通知本文"}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "テスト",
+            new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "通知本文" } })));
         var pubReplyOp = fx.ReadResponse(pubReplyKey)["operation_id"]!.GetValue<string>();
         fx.WriteStarted(pubReplyKey, $"started-{pubReplyOp}.json", pubReplyOp, "native-reply");
         fx.WriteResult(pubReplyKey, $"result-{pubReplyOp}.json", new JsonObject { ["operation_id"] = pubReplyOp, ["status"] = "prepared" });
         File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
         await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
-        Expect(fx.ReadResponse(pubReplyKey)["error_code"]?.GetValue<string>() == "publication_blocked", "expected publication_blocked");
-        File.Delete(Path.Combine(fx.ExchangeDir, pubReplyKey, "response.json"));
+        var pubReplyErr = fx.ReadResponse(pubReplyKey);
+        Expect(pubReplyErr["error_code"]?.GetValue<string>() == "publication_blocked"
+            && pubReplyErr["retryable"]?.GetValue<bool>() == true,
+            "expected retryable publication_blocked: " + pubReplyErr.ToJsonString());
         await fx.ScanAsync(_ => throw new InvalidOperationException("model called on reply publish recovery"));
         Expect(fx.ReadResponse(pubReplyKey)["state"]?.GetValue<string>() == "finished"
             && fx.ReadResponse(pubReplyKey)["delivery_status"]?.GetValue<string>() == "prepared", "reply publish recovery failed");
 
         var pubFetchKey = fx.ReqKey("task-advisor", "pub-fetch-1");
         fx.WriteRequest("task-advisor", "routine", "pub-fetch-1", "フェッチ公開リトライ");
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"operation","reason":"読取","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "読取",
+            new JsonArray(new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "プロジェクトA" } })));
         var pubFetchOp = fx.ReadResponse(pubFetchKey)["operation_id"]!.GetValue<string>();
         fx.WriteStarted(pubFetchKey, $"started-{pubFetchOp}.json", pubFetchOp, "notion-fetch");
         fx.WriteResult(pubFetchKey, $"result-{pubFetchOp}.json", new JsonObject { ["operation_id"] = pubFetchOp, ["status"] = "succeeded", ["body"] = "ok" });
         File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
         await fx.ScanAsync(_ => Task.FromResult(new AgentRun(0, "", "", false)));
-        Expect(fx.ReadResponse(pubFetchKey)["error_code"]?.GetValue<string>() == "publication_blocked", "expected fetch publication_blocked");
-        File.Delete(Path.Combine(fx.ExchangeDir, pubFetchKey, "response.json"));
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"), """{"outcome":"quiet","reason":"再判断完了"}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        var pubFetchErr = fx.ReadResponse(pubFetchKey);
+        Expect(pubFetchErr["error_code"]?.GetValue<string>() == "publication_blocked"
+            && pubFetchErr["retryable"]?.GetValue<bool>() == true,
+            "expected retryable fetch publication_blocked: " + pubFetchErr.ToJsonString());
+        await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "再判断完了"));
         Expect(fx.ReadResponse(pubFetchKey)["state"]?.GetValue<string>() == "finished", "fetch publish recovery did not enter round 2");
 
-        // 5. judging with missing gateway-session.txt fails cleanly with gateway_history (0 model launches).
-        var judgEvent = "judg-missing-session";
+        // 4b. Semantic premise_changed stops immediately as non-retryable error and is skipped on subsequent scans.
+        var semKey = fx.ReqKey("digest-advisor", "semantic-stop-1");
+        fx.WriteRequest("digest-advisor", "routine", "semantic-stop-1", "意味的競合テスト");
+        var semScan1 = await fx.ScanAsync(async r =>
+        {
+            await fx.PushFileAsync("bots/x-post-watcher/history.md", "先行変更 https://example.org/raced");
+            return await fx.CommitOperationsAsync(r, "競合通知",
+                new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "案内 https://example.org/raced" } }));
+        });
+        Expect(semScan1["errors"]!.GetValue<int>() == 1, "expected semantic error count 1");
+        var semErr = fx.ReadResponse(semKey);
+        Expect(semErr["state"]?.GetValue<string>() == "error"
+            && semErr["error_code"]?.GetValue<string>() == "premise_changed"
+            && semErr["retryable"]?.GetValue<bool>() == false,
+            "semantic stop must not be retryable: " + semErr.ToJsonString());
+        var semScan2 = await fx.ScanAsync(_ => throw new InvalidOperationException("model called on non-retryable semantic stop"));
+        Expect(semScan2["processed"]!.GetValue<int>() == 0 && semScan2["errors"]!.GetValue<int>() == 0,
+            "semantic stop was retried: " + semScan2.ToJsonString());
+
+        // 4c. Watch mode (--fallback-seconds 0) retries transient publish failures via retry timer without extra file events,
+        //     and stops self-waking as watch_retries_exhausted=true when retries are exhausted (still recoverable by once).
+        var watchPubKey = fx.ReqKey("digest-advisor", "watch-pub-1");
+        var watchPubReqDir = Directory.CreateDirectory(Path.Combine(fx.ExchangeDir, watchPubKey)).FullName;
+        var watchFailKey = fx.ReqKey("task-advisor", "watch-fail-1");
+        var watchFailReqDir = Directory.CreateDirectory(Path.Combine(fx.ExchangeDir, watchFailKey)).FullName;
+        var watchPubFlags = new Dictionary<string, string>(fx.Flags) { ["mode"] = "watch", ["fallback-seconds"] = "0" };
+        using var watchRetryCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var watchRetryTask = RunAsync(watchPubFlags, r =>
+        {
+            var evDir = Path.GetDirectoryName(Path.GetDirectoryName(r)!)!;
+            var inputTxt = File.ReadAllText(Path.Combine(evDir, "input.txt"));
+            if (inputTxt == "watch一時障害テスト")
+                return fx.CommitOperationsAsync(r, "通知", new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "Watch再公開本文" } }));
+            return fx.CommitCompleteAsync(r, "quiet", "Exhaustedテスト");
+        }, watchRetryCts.Token, watchRetryDelaysMs: [50, 100]);
+
+        await Task.Delay(150);
+        fx.WriteRequest("digest-advisor", "routine", "watch-pub-1", "watch一時障害テスト");
+        var watchPubExec = await WaitForResponseStateAsync(watchPubReqDir, "execute", TimeSpan.FromSeconds(5), watchRetryCts.Token);
+        var watchPubOp = watchPubExec["operation_id"]!.GetValue<string>();
+        fx.WriteStarted(watchPubKey, watchPubExec["started_file"]!.GetValue<string>(), watchPubOp, "native-reply");
+        File.WriteAllText(Path.Combine(fx.Remote, "fail-once"), "1", Utf8NoBom);
+        fx.WriteResult(watchPubKey, watchPubExec["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = watchPubOp, ["status"] = "prepared" });
+
+        var watchPubFin = await WaitForResponseStateAsync(watchPubReqDir, "finished", TimeSpan.FromSeconds(5), watchRetryCts.Token);
+        Expect(watchPubFin["delivery_status"]?.GetValue<string>() == "prepared",
+            "watch transient publish recovery failed: " + watchPubFin.ToJsonString());
+
+        Directory.Move(fx.Remote, movedRemote);
+        fx.WriteRequest("task-advisor", "routine", "watch-fail-1", "watch上限到達テスト");
+        var watchFailErr = await WaitForResponseStateAsync(watchFailReqDir, "error", TimeSpan.FromSeconds(5), watchRetryCts.Token);
+        Expect(watchFailErr["retryable"]?.GetValue<bool>() == true
+            && watchFailErr["watch_retries_exhausted"]?.GetValue<bool>() == true
+            && watchFailErr["retry_count"]?.GetValue<int>() == 3,
+            "expected exhausted transient error: " + watchFailErr.ToJsonString());
+
+        await Task.Delay(150);
+        watchRetryCts.Cancel();
+        var watchRetrySummary = await watchRetryTask;
+        Expect(watchRetrySummary["scans"]!.GetValue<int>() <= 12,
+            "watch kept looping after exhausting transient retries: " + watchRetrySummary.ToJsonString());
+
+        Directory.Move(movedRemote, fx.Remote);
+        var onceAfterWatch = await fx.ScanAsync(r => fx.CommitCompleteAsync(r, "quiet", "once回収"));
+        Expect(onceAfterWatch["processed"]!.GetValue<int>() == 1
+            && fx.ReadResponse(watchFailKey)["state"]?.GetValue<string>() == "finished",
+            "once scan did not recover watch-exhausted transient error");
+
+        // 5. judging without turn_committed fails cleanly with interrupted_judgment (0 model launches).
+        var judgEvent = "judg-interrupted";
         var judgInput = Path.Combine(fx.Root, "judg-input.txt");
-        File.WriteAllText(judgInput, "セッション欠損", Utf8NoBom);
+        File.WriteAllText(judgInput, "中断テスト", Utf8NoBom);
         try
         {
             await Outreach.RunAsync("start", new Dictionary<string, string>
@@ -1229,21 +1364,17 @@ static class DotExchange
         }
         catch (InvalidOperationException) { }
         var judgKey = fx.ReqKey("task-advisor", judgEvent);
-        fx.WriteRequest("task-advisor", "routine", judgEvent, "セッション欠損");
-        await fx.ScanAsync(_ => throw new InvalidOperationException("model launched during judging recovery"));
+        fx.WriteRequest("task-advisor", "routine", judgEvent, "中断テスト");
+        await fx.ScanAsync(_ => throw new InvalidOperationException("model launched during interrupted judging"));
         var judgResp = fx.ReadResponse(judgKey);
-        Expect(judgResp["state"]?.GetValue<string>() == "error" && judgResp["error_code"]?.GetValue<string>() == "gateway_history",
-            "expected gateway_history error: " + judgResp.ToJsonString());
+        Expect(judgResp["state"]?.GetValue<string>() == "error" && judgResp["error_code"]?.GetValue<string>() == "interrupted_judgment",
+            "expected interrupted_judgment error: " + judgResp.ToJsonString());
 
         // 6. Result submitted without started marker is rejected with missing_started_marker.
         var noStartKey = fx.ReqKey("task-advisor", "no-start-1");
         fx.WriteRequest("task-advisor", "routine", "no-start-1", "開始印欠落テスト");
-        await fx.ScanAsync(r =>
-        {
-            File.WriteAllText(Path.Combine(r, "decision.json"),
-                """{"outcome":"operation","reason":"読取","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}""", Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
-        });
+        await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "読取",
+            new JsonArray(new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "プロジェクトA" } })));
         var noStartOp = fx.ReadResponse(noStartKey)["operation_id"]!.GetValue<string>();
         fx.WriteResult(noStartKey, $"result-{noStartOp}.json", new JsonObject { ["operation_id"] = noStartOp, ["status"] = "succeeded", ["body"] = "bypass" });
         await fx.ScanAsync(_ => throw new InvalidOperationException("model called on missing_started_marker"));
@@ -1261,11 +1392,10 @@ static class DotExchange
         var watchTask = RunAsync(watchFlags, r =>
         {
             var roundDir = Path.GetFileName(r);
-            var decision = roundDir == "round-1"
-                ? """{"outcome":"operation","reason":"FSW読取","operation":{"capability_id":"notion-fetch","arguments":{"target":"プロジェクトA"}}}"""
-                : """{"outcome":"quiet","reason":"FSW完了"}""";
-            File.WriteAllText(Path.Combine(r, "decision.json"), decision, Utf8NoBom);
-            return Task.FromResult(new AgentRun(0, "", "", false));
+            return roundDir == "round-1"
+                ? fx.CommitOperationsAsync(r, "FSW読取",
+                    new JsonArray(new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "プロジェクトA" } }))
+                : fx.CommitCompleteAsync(r, "quiet", "FSW完了");
         }, watchCts.Token);
 
         await Task.Delay(150);
@@ -1470,6 +1600,66 @@ static class DotExchange
 
         public Task<JsonObject> ScanAsync(Func<string, Task<AgentRun>> launch) => RunAsync(Flags, launch);
 
+        public string? InspectSessionKey(string bot, string eventKey) =>
+            Outreach.InspectEvent(DataRoot, Remote, "main", bot, eventKey).GatewaySessionKey;
+
+        private static (string EventDir, string EventId, string TurnToken) ReadTurnContext(string round)
+        {
+            var agentRoot = Path.GetDirectoryName(round)!;
+            var eventDir = Path.GetDirectoryName(agentRoot)!;
+            var state = JsonHelp.ParseObject(File.ReadAllText(Path.Combine(eventDir, "state.json")));
+            return (eventDir, Path.GetFileName(eventDir), JsonHelp.RequiredString(state, "turn_token"));
+        }
+
+        public async Task<AgentRun> CommitCompleteAsync(string round, string outcome, string reason, JsonObject? confirmation = null)
+        {
+            var (eventDir, eventId, token) = ReadTurnContext(round);
+            var flags = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["catalog"] = CatalogPath,
+                ["data-root"] = DataRoot,
+                ["event-id"] = eventId,
+                ["turn-token"] = token,
+                ["outcome"] = outcome,
+                ["reason"] = reason
+            };
+            if (confirmation is not null)
+            {
+                var confPath = Path.Combine(eventDir, "scratch", "conf.json");
+                Directory.CreateDirectory(Path.GetDirectoryName(confPath)!);
+                File.WriteAllText(confPath, confirmation.ToJsonString(), Utf8NoBom);
+                flags["confirmation-file"] = confPath;
+            }
+            await Outreach.CompleteAsync(flags);
+            return new AgentRun(0, "", "", false);
+        }
+
+        public async Task<AgentRun> CommitOperationsAsync(string round, string reason, JsonArray operations, JsonObject? confirmation = null)
+        {
+            var (eventDir, eventId, token) = ReadTurnContext(round);
+            var scratch = Path.Combine(eventDir, "scratch");
+            Directory.CreateDirectory(scratch);
+            var opsPath = Path.Combine(scratch, "ops.json");
+            File.WriteAllText(opsPath, operations.ToJsonString(), Utf8NoBom);
+            var flags = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["catalog"] = CatalogPath,
+                ["data-root"] = DataRoot,
+                ["event-id"] = eventId,
+                ["turn-token"] = token,
+                ["reason"] = reason,
+                ["operations-file"] = opsPath
+            };
+            if (confirmation is not null)
+            {
+                var confPath = Path.Combine(scratch, "conf.json");
+                File.WriteAllText(confPath, confirmation.ToJsonString(), Utf8NoBom);
+                flags["confirmation-file"] = confPath;
+            }
+            await Outreach.RequestOperationsAsync(flags);
+            return new AgentRun(0, "", "", false);
+        }
+
         public void WriteRequest(string bot, string trigger, string eventKey, string text, string? replyTo = null) =>
             WriteRequestTo(ReqKey(bot, eventKey), bot, trigger, eventKey, text, replyTo);
 
@@ -1509,6 +1699,21 @@ static class DotExchange
 
         public async Task<string> ShowAsync(string relative) =>
             await GitProcess.RequiredAsync(Remote, "show", "main:" + relative);
+
+        public async Task<string> PushFileAsync(string relative, string content)
+        {
+            var side = Path.Combine(Root, "side-" + Guid.NewGuid().ToString("N")[..8]);
+            await GitProcess.RequiredAsync(Root, "clone", Remote, side);
+            await GitProcess.RequiredAsync(side, "config", "user.name", "peer");
+            await GitProcess.RequiredAsync(side, "config", "user.email", "peer@example.invalid");
+            var path = Path.Combine(side, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, content.Replace("\r\n", "\n", StringComparison.Ordinal), Utf8NoBom);
+            await GitProcess.RequiredAsync(side, "add", "--", relative);
+            await GitProcess.RequiredAsync(side, "commit", "-m", "side " + relative);
+            await GitProcess.RequiredAsync(side, "push", "origin", "HEAD:refs/heads/main");
+            return await GitProcess.RequiredAsync(side, "rev-parse", "HEAD");
+        }
 
         public void InstallFailOnceHook()
         {

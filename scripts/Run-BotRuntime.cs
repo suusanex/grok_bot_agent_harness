@@ -63,6 +63,24 @@ static class BotRuntimeEntry
                 Console.WriteLine(JsonHelp.Write(result));
                 return 0;
             }
+            if (command == "record-effect")
+            {
+                var result = await Outreach.RecordEffectAsync(flags);
+                Console.WriteLine(JsonHelp.Write(result));
+                return 0;
+            }
+            if (command == "request-operations")
+            {
+                var result = await Outreach.RequestOperationsAsync(flags);
+                Console.WriteLine(JsonHelp.Write(result));
+                return 0;
+            }
+            if (command == "complete")
+            {
+                var result = await Outreach.CompleteAsync(flags);
+                Console.WriteLine(JsonHelp.Write(result));
+                return 0;
+            }
             if (command == "dot-exchange")
             {
                 var result = await DotExchange.RunAsync(flags);
@@ -153,9 +171,10 @@ static class BotRuntimeEntry
     private static string Usage() =>
         """
         Catalog option (all runtime commands): [--catalog <file>] (defaults to ./bots/catalog.json)
-        Outreach: start | result | publish --bot --event --data-root --remote [--branch main --catalog <file>]
+        Outreach: start | result | publish --bot --event --data-root --remote [--branch main --catalog <file> --openclaw-agent <id>]
         start: --trigger --text-file; result: --result-file
-        DotExchange: dot-exchange --data-root --remote [--branch main --catalog <file> --exchange-dir <dir> --bots <bot1,bot2> --mode once|watch --recover-request <sha256> --fallback-seconds 300 --max-seconds <n>]
+        Turn tools: record-effect | request-operations | complete --data-root --event-id --turn-token
+        DotExchange: dot-exchange --data-root --remote [--branch main --catalog <file> --exchange-dir <dir> --bots <bot1,bot2> --mode once|watch --openclaw-agent <id> --fallback-seconds 300 --max-seconds <n>]
         Self-tests: --self-test | --outreach-self-test | --dot-exchange-self-test
         Commands: accept, read-view, submit-decision, return-result, resume, recover-publication, record-delivery, judge, --self-test
         Common: --data-root --remote [--branch main --catalog <file>] --namespace --environment

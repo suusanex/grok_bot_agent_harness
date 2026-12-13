@@ -5,7 +5,16 @@ namespace BotRuntime;
 
 sealed record MemoryMerge(string Writer, string Resource, JsonArray Edits);
 
-sealed record PublishRequest(string IntakeId, string TransactionId, string ContentHash, IReadOnlyDictionary<string, string> Writes, IReadOnlyDictionary<string, string> RequiredHashes, MemoryMerge? Merge = null);
+sealed record WorkspaceMemoryMerge(string Resource, string BaseSha256, IReadOnlyList<LineHunkPatch> Hunks, bool EditedTrailingNewline);
+
+sealed record PublishRequest(
+    string IntakeId,
+    string TransactionId,
+    string ContentHash,
+    IReadOnlyDictionary<string, string> Writes,
+    IReadOnlyDictionary<string, string> RequiredHashes,
+    MemoryMerge? Merge = null,
+    IReadOnlyList<WorkspaceMemoryMerge>? WorkspaceMerges = null);
 
 sealed record PublishOutcome(string Status, string? Commit);
 
@@ -30,12 +39,23 @@ sealed class Publisher
 
     public async Task<string> ReadOriginTextAsync(string relative)
     {
+        return await TryReadOriginTextAsync(relative)
+            ?? throw new RuntimeFailure("read_failed", "Published file is missing: " + relative);
+    }
+
+    public async Task<string?> TryReadOriginTextAsync(string relative)
+    {
         await EnsureCacheAsync();
         await EnsureRemoteAsync();
         await GitProcess.RequiredAsync(cache, "fetch", "origin", branch);
+        var listing = await GitProcess.RunAsync(cache, "ls-tree", "--name-only", "origin/" + branch, "--", relative);
+        if (listing.Code != 0)
+            throw new RuntimeFailure("git", "ls-tree --name-only\n" + listing.Stdout + listing.Stderr);
+        if (string.IsNullOrWhiteSpace(listing.Stdout))
+            return null;
         var result = await GitProcess.RunAsync(cache, "show", "origin/" + branch + ":" + relative);
         if (result.Code != 0)
-            throw new RuntimeFailure("read_failed", "Published file is missing: " + relative + Environment.NewLine + result.Stderr);
+            throw new RuntimeFailure("git", "show " + relative + "\n" + result.Stdout + result.Stderr);
         return NormalizeText(result.Stdout);
     }
 
@@ -136,7 +156,7 @@ sealed class Publisher
         var merged = await ApplyMemoryEditsAsync(request, head);
         Apply(worktree, merged.Writes);
         var add = new List<string> { "add", "--" };
-        add.AddRange(request.Writes.Keys);
+        add.AddRange(merged.Writes.Keys);
         await GitProcess.RequiredAsync(worktree, add.ToArray());
         var staged = await GitProcess.RequiredAsync(worktree, "diff", "--cached", "--name-only");
         if (string.IsNullOrWhiteSpace(staged))
@@ -159,7 +179,7 @@ sealed class Publisher
         await GitProcess.RequiredAsync(worktree, "reset", "--hard", revision);
         Apply(worktree, rebased.Writes);
         var add = new List<string> { "add", "--" };
-        add.AddRange(request.Writes.Keys);
+        add.AddRange(rebased.Writes.Keys);
         await GitProcess.RequiredAsync(worktree, add.ToArray());
         await GitProcess.RequiredAsync(worktree, "commit", "-m", "bot-runtime " + request.TransactionId + " " + request.ContentHash);
         var pushed = await PushAsync(worktree);
@@ -171,24 +191,43 @@ sealed class Publisher
 
     private async Task<PublishRequest> ApplyMemoryEditsAsync(PublishRequest request, string revision)
     {
-        if (request.Merge is not { } merge) return request;
-        var resource = merge.Resource;
-        var path = catalog.GetResource(resource).RelativePath;
-        var current = await GitProcess.RunAsync(cache, "show", revision + ":" + path);
-        if (current.Code != 0) throw new RuntimeFailure("premise_changed", "Memory resource is missing: " + resource);
-        var texts = new Dictionary<string, string> { [resource] = NormalizeText(current.Stdout) };
-        var text = texts[resource];
-        foreach (var edit in merge.Edits.Cast<JsonObject>())
+        var currentRequest = request;
+        if (currentRequest.Merge is { } merge)
         {
-            var anchor = JsonHelp.RequiredString(edit, "before");
-            var offset = text.IndexOf(anchor, StringComparison.Ordinal);
-            var end = offset + anchor.Length;
-            if (offset < 0 || (offset == 0 ? "\n" : text.Substring(offset - 1, 1)) != edit["left_boundary"]?.ToString() ||
-                (end == text.Length ? "\n" : text.Substring(end, 1)) != edit["right_boundary"]?.ToString())
-                throw new RuntimeFailure("premise_changed", "The feedback target changed before publication.");
+            var resource = merge.Resource;
+            var path = catalog.GetResource(resource).RelativePath;
+            var current = await GitProcess.RunAsync(cache, "show", revision + ":" + path);
+            if (current.Code != 0) throw new RuntimeFailure("premise_changed", "Memory resource is missing: " + resource);
+            var texts = new Dictionary<string, string> { [resource] = NormalizeText(current.Stdout) };
+            var text = texts[resource];
+            foreach (var edit in merge.Edits.Cast<JsonObject>())
+            {
+                var anchor = JsonHelp.RequiredString(edit, "before");
+                var offset = text.IndexOf(anchor, StringComparison.Ordinal);
+                var end = offset + anchor.Length;
+                if (offset < 0 || (offset == 0 ? "\n" : text.Substring(offset - 1, 1)) != edit["left_boundary"]?.ToString() ||
+                    (end == text.Length ? "\n" : text.Substring(end, 1)) != edit["right_boundary"]?.ToString())
+                    throw new RuntimeFailure("premise_changed", "The feedback target changed before publication.");
+            }
+            var merged = MemoryDiff.Apply(catalog, catalog.GetBot(merge.Writer), texts, merge.Edits, ["intake", "result"]);
+            currentRequest = currentRequest with { Writes = new Dictionary<string, string>(currentRequest.Writes) { [path] = merged[resource] } };
         }
-        var merged = MemoryDiff.Apply(catalog, catalog.GetBot(merge.Writer), texts, merge.Edits, ["intake", "result"]);
-        return request with { Writes = new Dictionary<string, string>(request.Writes) { [path] = merged[resource] } };
+        if (currentRequest.WorkspaceMerges is { Count: > 0 } workspaceMerges)
+        {
+            var updatedWrites = new Dictionary<string, string>(currentRequest.Writes, StringComparer.Ordinal);
+            foreach (var wsMerge in workspaceMerges)
+            {
+                var path = catalog.GetResource(wsMerge.Resource).RelativePath;
+                var current = await GitProcess.RunAsync(cache, "show", revision + ":" + path);
+                if (current.Code != 0)
+                    throw new RuntimeFailure("premise_changed", "Memory resource is missing: " + wsMerge.Resource);
+                var remoteText = NormalizeText(current.Stdout);
+                if (updatedWrites.ContainsKey(path) && Hashing.Sha256(remoteText) == wsMerge.BaseSha256) continue;
+                updatedWrites[path] = WorkspaceMemoryDiff.Apply(remoteText, wsMerge.Hunks, wsMerge.EditedTrailingNewline);
+            }
+            currentRequest = currentRequest with { Writes = updatedWrites };
+        }
+        return currentRequest;
     }
 
     private async Task VerifyRequiredAsync(PublishRequest request)
