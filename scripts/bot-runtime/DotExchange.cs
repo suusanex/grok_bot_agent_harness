@@ -1066,7 +1066,7 @@ static class DotExchange
         fx.WriteResult(day2Key, $"result-{day2Op}.json", new JsonObject { ["operation_id"] = day2Op, ["status"] = "prepared" });
         await fx.ScanAsync(_ => throw new InvalidOperationException("model invoked on day2 result"));
 
-        // Chat with reply_to confirms Day 1 prepared reply + runs hatena-save + native-reply with delivery_reference.
+        // Chat with reply_to confirms Day 1 prepared reply + runs notion-append + native-reply with delivery_reference.
         var chatKey = fx.ReqKey("digest-advisor", "digest-chat-1");
         const string quote = "day1の記事は興味あり。保存して";
         fx.WriteRequest("digest-advisor", "chat", "digest-chat-1", quote, replyTo: day1Op);
@@ -1080,14 +1080,14 @@ static class DotExchange
                 ["source_quote"] = quote
             };
             await fx.CommitOperationsAsync(r, "明示的な興味ありのため保存",
-                new JsonArray(new JsonObject { ["capability_id"] = "hatena-save", ["arguments"] = new JsonObject { ["url"] = "https://example.org/day1" } }),
+                new JsonArray(new JsonObject { ["capability_id"] = "notion-append", ["arguments"] = new JsonObject { ["body"] = "https://example.org/day1" } }),
                 confirmation);
             return new AgentRun(0, "", "", false);
         });
         var saveResp = fx.ReadResponse(chatKey);
-        Expect(saveResp["state"]?.GetValue<string>() == "execute" && saveResp["operation"]?["capability_id"]?.GetValue<string>() == "hatena-save", "hatena-save not handed off");
+        Expect(saveResp["state"]?.GetValue<string>() == "execute" && saveResp["operation"]?["capability_id"]?.GetValue<string>() == "notion-append", "notion-append not handed off");
         var saveOp = saveResp["operation_id"]!.GetValue<string>();
-        fx.WriteStarted(chatKey, $"started-{saveOp}.json", saveOp, "hatena-save");
+        fx.WriteStarted(chatKey, $"started-{saveOp}.json", saveOp, "notion-append");
         fx.WriteResult(chatKey, saveResp["result_file"]!.GetValue<string>(), new JsonObject { ["operation_id"] = saveOp, ["status"] = "succeeded", ["body"] = "saved" });
         await fx.ScanAsync(r => fx.CommitOperationsAsync(r, "保存報告",
             new JsonArray(new JsonObject { ["capability_id"] = "native-reply", ["arguments"] = new JsonObject { ["body"] = "ブックマークに保存しました。" } })));
@@ -1579,7 +1579,7 @@ static class DotExchange
                   "outreach": true,
                   "allow_dot_exchange": true,
                   "resources": ["shared-profile", "digest-state"],
-                  "capabilities": ["hatena-save", "native-reply"],
+                  "capabilities": ["notion-append", "native-reply"],
                   "peer_bots": ["x-post-watcher"]
                 },
                 {

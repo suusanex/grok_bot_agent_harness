@@ -18,13 +18,13 @@ MIT License · C# · .NET · PowerShell
 
 ## Architecture Overview
 
-While leveraging Grok Bot or Business Dot for chat, scheduled runs, and authenticated native tools (X search, Notion integration, Hatena Bookmark saving, user notifications), this harness offloads investigation, reasoning, memory management, and Git publication to external coding agent CLIs or OpenClaw Gateway.
+While leveraging Grok Bot or Business Dot for chat, scheduled runs, and authenticated native tools (X search, Notion integration, user notifications), this harness offloads investigation, reasoning, memory management, and Git publication to external coding agent CLIs or OpenClaw Gateway.
 
 ```mermaid
 flowchart TB
   subgraph Caller["Caller Environment"]
     Bot["Caller Bot (Grok Bot / Business Dot)"]
-    Native["Native Capabilities (x-fetch, notion-fetch, notion-question, notion-append, hatena-save, native-reply)"]
+    Native["Native Capabilities (x-fetch, notion-fetch, notion-question, notion-append, native-reply)"]
     Bot <--> Native
   end
 
@@ -50,7 +50,7 @@ Bot-specific definitions, roles, memory, and operational history stay in your pr
 
 - **Git-backed state and memory persistence**: Tracks raw intake payloads, agent decisions, memory file diffs, operation results, and delivery records as Git commits, with conflict detection (`premise_changed`) and idempotent re-publication (`publish` / `recover-publication`).
 - **Agent-led investigation and reasoning**: The backend chooses sources, tools and attempts under its own permissions. The catalog defines operations the caller can perform, not an allowlist for the agent.
-- **Separation via external catalog (`bots/catalog.json`)**: Declare per-bot subsets of the 6 built-in capabilities, memory resources, reference files, and capability description overrides without modifying the shared runtime.
+- **Separation via external catalog (`bots/catalog.json`)**: Declare per-bot subsets of the 5 built-in capabilities, memory resources, reference files, and capability description overrides without modifying the shared runtime.
 - **Two integration paths**:
   - **Outreach path (`start` / `result` / `publish`)**: Standard CLI flow via Grok CLI / Grok Build or OpenClaw Gateway.
   - **Dot file-exchange path (`dot-exchange` + `Render-DotApply.ps1`)**: A resident host for Business Dot communicating over shared `request.json` / `result-<opId>.json` files, paired with a setup prompt renderer.

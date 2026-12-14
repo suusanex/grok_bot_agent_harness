@@ -17,8 +17,6 @@ sealed class BotCatalog
             "起動元BotのNotion接続による既存質問先への本人向け質問の登録・更新。読取の代用にはせず、既存条件下で arguments に target（対象）と question（質問文）を明示する。"),
         new("notion-append", CapabilityEffect.Write, ["body"],
             "チャットで得た共有可能な記録を起動元Botが指定済みのNotion記録先に追記する。arguments は body（追記する本文）のみ。保存先変更、既存記録の変更・削除は不可。"),
-        new("hatena-save", CapabilityEffect.Write, ["url"],
-            "起動元Botのはてなブックマーク連携による記事保存。本人が明示的に興味を示し、保存禁止の指定がない対象記事に限り arguments.url を指定する。既存登録はスキップし、導入済みの公開・タグ設定に従って保存する。"),
         new("native-reply", CapabilityEffect.Reply, ["body"],
             "起動元Botから本人への返信・通知。outcome を notify にし、arguments.body に本人へ届ける本文を書く。")
     ];

@@ -137,14 +137,14 @@ static class RuntimeSelfTest
         var unknownCapDenied = await fx.AcceptAsync("digest-advisor", "production", "thread", "retired capability", "retired-1");
         var rejectedLegacy = await fx.Host.SubmitDecisionAsync(Str(unknownCapDenied, "intake_id"), Decision(unknownCapDenied, "complete", [], ("fetch", "news-fetch", new JsonObject())));
         Expect(Code(rejectedLegacy) == "capability_forbidden", "digest-advisor was allowed to invoke unregistered capability");
-        var x = await fx.AcceptAsync("x-post-watcher", "production", "thread", "no hatena", "x-1");
-        var hatena = Decision(x, "complete", [], ("save", "hatena-save", new JsonObject()));
-        var denied = await fx.Host.SubmitDecisionAsync(Str(x, "intake_id"), hatena);
-        Expect(Code(denied) == "capability_forbidden", "x bot was allowed to save to hatena");
-        var digest = await fx.AcceptAsync("digest-advisor", "production", "thread", "hatena args", "hatena-1");
-        var missingUrl = Decision(digest, "complete", [], ("save", "hatena-save", new JsonObject()));
-        var rejectedSave = await fx.Host.SubmitDecisionAsync(Str(digest, "intake_id"), missingUrl);
-        Expect(Code(rejectedSave) == "argument_required", "hatena save without a url was handed off");
+        var x = await fx.AcceptAsync("x-post-watcher", "production", "thread", "no append", "x-1");
+        var append = Decision(x, "complete", [], ("save", "notion-append", new JsonObject()));
+        var denied = await fx.Host.SubmitDecisionAsync(Str(x, "intake_id"), append);
+        Expect(Code(denied) == "capability_forbidden", "x bot was allowed to save to append");
+        var digest = await fx.AcceptAsync("digest-advisor", "production", "thread", "append args", "append-1");
+        var missingBody = Decision(digest, "complete", [], ("save", "notion-append", new JsonObject()));
+        var rejectedSave = await fx.Host.SubmitDecisionAsync(Str(digest, "intake_id"), missingBody);
+        Expect(Code(rejectedSave) == "capability_forbidden", "append save without a body was handed off");
         var memory = Decision(x, "complete", [Update("task-progress", "回答済み: 済", "回答済み: 侵害")]);
         var forbidden = await fx.Host.SubmitDecisionAsync(Str(x, "intake_id"), memory);
         Expect(Code(forbidden) == "memory_forbidden", "x bot wrote task progress");
@@ -195,7 +195,7 @@ static class RuntimeSelfTest
         Expect(Code(retiredCapFetch) == "capability_forbidden", "unregistered capability was allowed in registered_fetch");
         var native = await fx.Host.AcceptAsync(fx.Request("digest-advisor", "production", "route", "registered_fetch", "fetch", "fetch-2", "native-reply"));
         Expect(Code(native) == "capability_forbidden", "registered fetch handed off a native reply");
-        var write = await fx.Host.AcceptAsync(fx.Request("digest-advisor", "production", "route", "registered_fetch", "save", "fetch-3", "hatena-save"));
+        var write = await fx.Host.AcceptAsync(fx.Request("digest-advisor", "production", "route", "registered_fetch", "save", "fetch-3", "notion-append"));
         Expect(Code(write) == "capability_forbidden" && Kind(write) != "execute_operation", "registered fetch handed off a write");
         var question = await fx.Host.AcceptAsync(fx.Request("task-advisor", "production", "route", "registered_fetch", "ask", "fetch-4", "notion-question"));
         Expect(Code(question) == "capability_forbidden", "registered fetch handed off a question write");
@@ -605,8 +605,8 @@ static class RuntimeSelfTest
         Expect(Code(asked) == "capability_uninspected" && Kind(asked) != "execute_operation", "an uninspected question was handed off");
         var digest = await fx.AcceptAsync("digest-advisor", "production", "thread", "save direct", "save-direct-1");
         var directSave = await fx.Host.SubmitDecisionAsync(Str(digest, "intake_id"), Decision(digest, "complete", [],
-            ("save", "hatena-save", new JsonObject { ["url"] = "https://example.invalid/post" })));
-        Expect(Code(directSave) == "capability_uninspected" && Kind(directSave) != "execute_operation", "an uninspected hatena save was handed off");
+            ("save", "notion-append", new JsonObject { ["body"] = "https://example.invalid/post" })));
+        Expect(Code(directSave) == "capability_forbidden" && Kind(directSave) != "execute_operation", "an uninspected append save was handed off");
         var readThenWrite = await fx.AcceptAsync("task-advisor", "production", "room", "read then ask", "save-1");
         var handed = await fx.Host.SubmitDecisionAsync(Str(readThenWrite, "intake_id"), Decision(readThenWrite, "complete", [],
             ("fetch", "notion-fetch", NotionFetchArgs()),
@@ -642,7 +642,7 @@ static class RuntimeSelfTest
     {
         await using var fx = await Fixture.CreateAsync("agent");
         var x = await fx.AcceptAsync("x-post-watcher", "production", "thread", "保存しない", "agent-1");
-        var denied = Decision(x, "complete", [], ("save", "hatena-save", new JsonObject { ["url"] = "https://example.invalid/post" }));
+        var denied = Decision(x, "complete", [], ("save", "notion-append", new JsonObject { ["body"] = "https://example.invalid/post" }));
         var rejected = await fx.Host.SubmitAgentDecisionAsync(Str(x, "intake_id"), denied, "stdout-raw", "stderr-raw", 0);
         Expect(Code(rejected) == "capability_forbidden", "runtime treated the save prohibition sentence as the capability check");
         Expect(await File.ReadAllTextAsync(Path.Combine(fx.DataRoot, "agent", Str(x, "decision_request_id"), "stdout.txt"), Utf8) == "stdout-raw", "agent stdout was not preserved");
@@ -917,7 +917,7 @@ static class RuntimeSelfTest
         }
         var digestPrompt = AgentAdapter.DecisionPrompt(fx.Catalog, fx.Catalog.GetBot("digest-advisor"));
         Expect(digestPrompt.Contains("digest-state", StringComparison.Ordinal)
-            && digestPrompt.Contains("hatena-save", StringComparison.Ordinal)
+            && !digestPrompt.Contains("notion-append", StringComparison.Ordinal)
             && digestPrompt.Contains("native-reply", StringComparison.Ordinal)
             && !digestPrompt.Contains("watcher-state", StringComparison.Ordinal)
             && !digestPrompt.Contains("x-fetch", StringComparison.Ordinal),
@@ -931,7 +931,7 @@ static class RuntimeSelfTest
         var xPrompt = AgentAdapter.DecisionPrompt(fx.Catalog, fx.Catalog.GetBot("x-post-watcher"));
         Expect(xPrompt.Contains("watcher-state", StringComparison.Ordinal)
             && xPrompt.Contains("x-fetch", StringComparison.Ordinal)
-            && !xPrompt.Contains("hatena-save", StringComparison.Ordinal),
+            && !xPrompt.Contains("notion-append", StringComparison.Ordinal),
             "x-post-watcher judge prompt missing expected fields");
     }
 
@@ -1378,6 +1378,7 @@ static class RuntimeSelfTest
         }.ToJsonString());
         flags["bot"] = "digest-advisor";
         flags["backend"] = "openclaw";
+        flags["trigger"] = "chat";
         flags["event"] = "session-agent-test";
         var ocCaptureFlags = new Dictionary<string, string>(flags);
         var firstSession = "";
@@ -1399,7 +1400,7 @@ static class RuntimeSelfTest
             firstSession = Outreach.InspectEvent(fx.DataRoot, fx.Remote, "main", "digest-advisor", "session-agent-test").GatewaySessionKey!;
             Expect(firstSession.StartsWith("agent:custom-digest-agent:bot-runtime:", StringComparison.Ordinal),
                 "unexpected gateway_session_key: " + firstSession);
-            return await CommitOps(round, "質問", new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/s" })));
+            return await CommitOps(round, "質問", new JsonArray(Op("notion-append", new JsonObject { ["body"] = "https://example.org/s" })));
         });
         File.WriteAllText(flags["result-file"], new JsonObject { ["operation_id"] = ocStep1["operation_id"]!.DeepClone(), ["status"] = "succeeded" }.ToJsonString());
         var secondSession = "";
@@ -1413,7 +1414,7 @@ static class RuntimeSelfTest
         // Backend-first prompt content, capability_descriptions override, reference paths, and in-flight legacy recovery.
         flags.Remove("backend");
         flags["bot"] = "digest-advisor";
-        flags["trigger"] = "routine";
+        flags["trigger"] = "chat";
         flags["event"] = "prompt-digest-check";
         var digestPromptPath = "";
         var unregisteredErr = await ThrowsAsync(() => Outreach.RunAsync("start", flags, round =>
@@ -1428,7 +1429,7 @@ static class RuntimeSelfTest
             && !digestPrompt.Contains("ファイル操作は必ず上記のイベント専用 worktree", StringComparison.Ordinal)
             && !digestPrompt.Contains("参照・編集対象外", StringComparison.Ordinal),
             "digest prompt exposed retired format or over-restricted non-worktree file/tool operations");
-        Expect(digestPrompt.Contains("hatena-save", StringComparison.Ordinal)
+        Expect(digestPrompt.Contains("notion-append", StringComparison.Ordinal)
             && digestPrompt.Contains("demo-digest", StringComparison.Ordinal)
             && digestPrompt.Contains("native-reply", StringComparison.Ordinal)
             && digestPrompt.Contains("外部ツール、Skill、ローカル CLI", StringComparison.Ordinal)
@@ -1572,15 +1573,15 @@ static class RuntimeSelfTest
                 new JsonArray(Op("notion-append", new JsonObject { ["body"] = " " + appendBody + " " }))));
             Expect(dupErr.Code == "duplicate_effect", "unknown append allowed to queue again");
             return await CommitOps(round, "別記事",
-                new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/b" })));
+                new JsonArray(Op("notion-append", new JsonObject { ["body"] = "https://example.org/b" })));
         });
-        Expect(independent["operation"]?["capability_id"]?.ToString() == "hatena-save", "independent op blocked after dedup");
+        Expect(independent["operation"]?["capability_id"]?.ToString() == "notion-append", "independent op blocked after dedup");
         Receipt(independent, "succeeded");
         var finish = await Outreach.RunAsync("result", flags, async round =>
         {
             var saveDup = await ThrowsAsync(() => CommitOps(round, "再保存試行",
-                new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/b" }))));
-            Expect(saveDup.Code == "duplicate_effect", "succeeded hatena-save allowed to queue again");
+                new JsonArray(Op("notion-append", new JsonObject { ["body"] = "https://example.org/b" }))));
+            Expect(saveDup.Code == "duplicate_effect", "succeeded notion-append allowed to queue again");
             return await CommitComplete(round, "updated", "既存結果");
         });
         Expect(Str(finish, "status") == "finished", "event did not finish after dedup rejection");
@@ -1589,6 +1590,15 @@ static class RuntimeSelfTest
         flags["event"] = "direct-then-delegated-dedup";
         var directDedup = await Outreach.RunAsync("start", flags, async round =>
         {
+            // 直接保存は正規化した URL で照合する。代行は重複判定より前の能力検査で拒否する。
+            var article = new JsonObject { ["url"] = "https://example.org/article" };
+            await RecordEffect(round, "hatena-save", article, "succeeded", "bookmark-verified");
+            var sameArticle = new JsonObject { ["url"] = "https://EXAMPLE.org:443/article" };
+            var repeated = await ThrowsAsync(() => RecordEffect(round, "hatena-save", sameArticle, "succeeded", "repeat"));
+            Expect(repeated.Code == "duplicate_effect", "duplicate article accepted");
+            var delegated = await ThrowsAsync(() => CommitOps(round, "代行不可", new JsonArray(Op("hatena-save", article))));
+            Expect(delegated.Code == "capability", "retired bookmark delegation accepted");
+            await RecordEffect(round, "hatena-save", new JsonObject { ["url"] = "https://example.org/other" }, "unknown", "other");
             await RecordEffect(round, "notion-append", new JsonObject { ["body"] = appendBody }, "succeeded", "direct-verified-01");
             var repRecordErr = await ThrowsAsync(() => RecordEffect(round, "notion-append", new JsonObject { ["body"] = appendBody }, "succeeded", "dup"));
             Expect(repRecordErr.Code == "duplicate_effect", "duplicate record-effect succeeded");
@@ -1596,10 +1606,10 @@ static class RuntimeSelfTest
                 new JsonArray(Op("notion-append", new JsonObject { ["body"] = appendBody }))));
             Expect(delDupErr.Code == "duplicate_effect", "delegated request-operations bypassed direct record-effect");
             return await CommitOps(round, "独立保存",
-                new JsonArray(Op("hatena-save", new JsonObject { ["url"] = "https://example.org/c" })));
+                new JsonArray(Op("notion-append", new JsonObject { ["body"] = "https://example.org/c" })));
         });
         Expect(directDedup["status"]?.ToString() == "execute"
-            && directDedup["operation"]?["capability_id"]?.ToString() == "hatena-save",
+            && directDedup["operation"]?["capability_id"]?.ToString() == "notion-append",
             "valid op blocked after direct record-effect dedup");
         Receipt(directDedup, "succeeded");
         var directEnd = await Outreach.RunAsync("result", flags, round =>
@@ -1617,13 +1627,13 @@ static class RuntimeSelfTest
         var stepSaveOnly = await Outreach.RunAsync("start", flags, async round =>
         {
             var batchErr = await ThrowsAsync(() => CommitOps(round, "未確認のまま返信を試行", new JsonArray(
-                Op("hatena-save", new JsonObject { ["url"] = "https://example.org/batch-check" }),
+                Op("notion-append", new JsonObject { ["body"] = "https://example.org/batch-check" }),
                 Op("native-reply", new JsonObject { ["body"] = "保存しました" }))));
             Expect(batchErr.Code == "decision", "expected decision rejection when batching native-reply");
             return await CommitOps(round, "先に保存のみ依頼", new JsonArray(
-                Op("hatena-save", new JsonObject { ["url"] = "https://example.org/batch-check" })));
+                Op("notion-append", new JsonObject { ["body"] = "https://example.org/batch-check" })));
         });
-        Expect(stepSaveOnly["operation"]?["capability_id"]?.ToString() == "hatena-save", "expected hatena-save after batch rejection");
+        Expect(stepSaveOnly["operation"]?["capability_id"]?.ToString() == "notion-append", "expected notion-append after batch rejection");
         Receipt(stepSaveOnly, "failed");
         var stepRealReply = await Outreach.RunAsync("result", flags, round =>
         {
@@ -1793,9 +1803,9 @@ static class RuntimeSelfTest
                   "outreach": true,
                   "allow_dot_exchange": true,
                   "resources": ["shared-profile", "digest-state"],
-                  "capabilities": ["hatena-save", "notion-append", "native-reply"],
+                  "capabilities": ["notion-append", "native-reply"],
                   "capability_descriptions": {
-                    "hatena-save": "起動元Botのはてなブックマーク連携による記事保存。タグ「demo-digest」で保存する。"
+                    "notion-append": "記録先「demo-digest」への追記。"
                   },
                   "peer_bots": ["x-post-watcher"],
                   "reference_files": ["bots/digest-advisor/introduction.md"],

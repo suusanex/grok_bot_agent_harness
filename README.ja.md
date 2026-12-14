@@ -2,7 +2,7 @@
 
 # grok_bot_agent_harness
 
-Grok Bot や Business 版 Dot のチャット・定期実行・外部ツール連携（X 検索、Notion 連携、はてな保存、本人通知など）を生かしつつ、調査・思考・記憶管理・Git 公開の共通制御を外部のコーディングエージェント CLI または OpenClaw Gateway へ分離する共通ハーネスです。
+Grok Bot や Business 版 Dot のチャット・定期実行・外部ツール連携（X 検索、Notion 連携、本人通知など）を生かしつつ、調査・思考・記憶管理・Git 公開の共通制御を外部のコーディングエージェント CLI または OpenClaw Gateway へ分離する共通ハーネスです。
 
 Bot 固有の定義・ロール・記憶・運用履歴は利用側のプライベートリポジトリ等に残し、このリポジトリは公開・再利用可能な共通 Runtime（C# File-based apps）、汎用テンプレート、ツール契約、設計ガイド、単独実行可能なサンプルを提供します。
 
@@ -12,7 +12,7 @@ Bot 固有の定義・ロール・記憶・運用履歴は利用側のプライ�
 flowchart TB
   subgraph Caller["起動元環境"]
     Bot["起動元 Bot (Grok Bot / Business Dot)"]
-    Native["組み込み能力 (x-fetch, notion-fetch, notion-question, notion-append, hatena-save, native-reply)"]
+    Native["組み込み能力 (x-fetch, notion-fetch, notion-question, notion-append, native-reply)"]
     Bot <--> Native
   end
 
@@ -36,7 +36,7 @@ flowchart TB
 
 - **Git バックエンドによる状態・記憶の保全**: 受付原文・判断出力・記憶ファイル差分・操作結果・配信記録を Git コミットとして追跡し、競合検出（`premise_changed`）と冪等な再公開（`publish` / `recover-publication`）を行います。
 - **バックエンド主体の調査・判断**: 情報源・ツール・試行順は各バックエンドが選びます。カタログは起動元への代行依頼の契約であり、判断担当の手段を制限しません。
-- **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 6 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
+- **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 5 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
 - **2 つの起動経路**:
   - **Outreach 経路 (`start` / `result` / `publish`)**: Grok CLI または OpenClaw Gateway を使った共通フロー。
   - **Dot ファイル交換経路 (`dot-exchange` + `Render-DotApply.ps1`)**: Business 版 Dot から接続 PC の独立ホストへ `request.json` / `result-<opId>.json` 経由で連携する常駐ホストと、設定プロンプト生成テンプレート。
