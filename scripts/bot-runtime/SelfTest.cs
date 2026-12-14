@@ -1590,6 +1590,15 @@ static class RuntimeSelfTest
         flags["event"] = "direct-then-delegated-dedup";
         var directDedup = await Outreach.RunAsync("start", flags, async round =>
         {
+            // 直接保存は正規化した URL で照合する。代行は重複判定より前の能力検査で拒否する。
+            var article = new JsonObject { ["url"] = "https://example.org/article" };
+            await RecordEffect(round, "hatena-save", article, "succeeded", "bookmark-verified");
+            var sameArticle = new JsonObject { ["url"] = "https://EXAMPLE.org:443/article" };
+            var repeated = await ThrowsAsync(() => RecordEffect(round, "hatena-save", sameArticle, "succeeded", "repeat"));
+            Expect(repeated.Code == "duplicate_effect", "duplicate article accepted");
+            var delegated = await ThrowsAsync(() => CommitOps(round, "代行不可", new JsonArray(Op("hatena-save", article))));
+            Expect(delegated.Code == "capability", "retired bookmark delegation accepted");
+            await RecordEffect(round, "hatena-save", new JsonObject { ["url"] = "https://example.org/other" }, "unknown", "other");
             await RecordEffect(round, "notion-append", new JsonObject { ["body"] = appendBody }, "succeeded", "direct-verified-01");
             var repRecordErr = await ThrowsAsync(() => RecordEffect(round, "notion-append", new JsonObject { ["body"] = appendBody }, "succeeded", "dup"));
             Expect(repRecordErr.Code == "duplicate_effect", "duplicate record-effect succeeded");
