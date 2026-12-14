@@ -247,7 +247,6 @@ static class AgentAdapter
             "notion-fetch" => "notion-fetch には target が要る。",
             "x-fetch" => "x-fetch には kind（search / bookmarks / likes）が要り、search には query、bookmarks・likes には range が要る。",
             "notion-question" => "notion-question には target と question を明示する。",
-            "hatena-save" => "hatena-save には url が要る。",
             "native-reply" => "native-reply には body が要る。",
             _ => ""
         }).Where(line => line.Length > 0);

@@ -469,8 +469,6 @@ static class Outreach
                 if (cap == "notion-append" && !HasText("body"))
                     throw new RuntimeFailure("decision", "Expected non-empty notion-append body");
                 BotCatalog.ValidateArguments(BotCatalog.GetCapability(cap), args);
-                if (cap == "hatena-save" && (!Uri.TryCreate(JsonHelp.RequiredString(args, "url"), UriKind.Absolute, out var url) || url.Scheme is not ("https" or "http")))
-                    throw new RuntimeFailure("capability", "Expected article URL");
 
                 var dup = ExternalEffects.Duplicate(effects, opObj);
                 if (dup != null)
@@ -931,7 +929,7 @@ static class Outreach
                     {input}
 
                     記録済み外部効果: {effects.ToJsonString()}
-                    {duplicateNote}代行可能な能力（{string.Join(", ", allowed)}）:
+                    {duplicateNote}調査・書込みは許可範囲で直接行い、起動元固有の機能が必要な場合だけ代行を依頼してください。代行可能な能力（{string.Join(", ", allowed)}）:
                     {capabilityGuides}
 
                     ■ ターン終了プロトコル（必須）
