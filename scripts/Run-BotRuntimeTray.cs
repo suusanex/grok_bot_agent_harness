@@ -130,37 +130,42 @@ internal sealed record TrayLaunchOptions(
         for (int i = 0; i < rawArgs.Length; i++)
         {
             var arg = rawArgs[i];
-            if (!passthroughOnly && arg == "--")
+            if (passthroughOnly)
+            {
+                childArgs.Add(arg);
+                continue;
+            }
+            if (arg == "--")
             {
                 passthroughOnly = true;
                 continue;
             }
-            if (!passthroughOnly && arg == "--title")
+            if (arg == "--title")
             {
                 title = RequireValue(rawArgs, ref i, "--title");
                 continue;
             }
-            if (!passthroughOnly && arg == "--exe")
+            if (arg == "--exe")
             {
                 exeOverride = RequireValue(rawArgs, ref i, "--exe");
                 continue;
             }
-            if (!passthroughOnly && arg == "--working-dir")
+            if (arg == "--working-dir")
             {
                 workingDirOverride = RequireValue(rawArgs, ref i, "--working-dir");
                 continue;
             }
-            if (!passthroughOnly && arg == "--log-dir")
+            if (arg == "--log-dir")
             {
                 logDirOverride = RequireValue(rawArgs, ref i, "--log-dir");
                 continue;
             }
-            if (!passthroughOnly && arg == "--no-auto-start")
+            if (arg == "--no-auto-start")
             {
                 autoStart = false;
                 continue;
             }
-            if (!passthroughOnly && arg == "--max-auto-restarts")
+            if (arg == "--max-auto-restarts")
             {
                 var raw = RequireValue(rawArgs, ref i, "--max-auto-restarts");
                 if (!int.TryParse(raw, out maxAutoRestarts) || maxAutoRestarts < 0 || maxAutoRestarts > 20)
@@ -169,10 +174,10 @@ internal sealed record TrayLaunchOptions(
                 }
                 continue;
             }
-            childArgs.Add(arg);
+            throw new ArgumentException($"Unknown option '{arg}'. Place child arguments after '--'.");
         }
 
-        if (childArgs.Count == 0)
+        if (!passthroughOnly || childArgs.Count == 0)
         {
             throw new ArgumentException("Child command arguments are required after '--'.");
         }
@@ -186,15 +191,18 @@ internal sealed record TrayLaunchOptions(
             : (repoRoot ?? Path.GetFullPath(currentDir));
 
         var exePath = ResolveExePath(exeOverride, baseDir, workingDir);
-        var dataRoot = ExtractFlagValue(childArgs, "--data-root");
-        var logDir = ResolveLogDirectory(logDirOverride, dataRoot, workingDir);
+        var rawDataRoot = ExtractFlagValue(childArgs, "--data-root");
+        var resolvedDataRoot = string.IsNullOrWhiteSpace(rawDataRoot)
+            ? null
+            : Path.GetFullPath(rawDataRoot, workingDir);
+        var logDir = ResolveLogDirectory(logDirOverride, resolvedDataRoot, workingDir);
 
         return new TrayLaunchOptions(
             Title: title,
             ExePath: exePath,
             WorkingDirectory: workingDir,
             LogDirectory: logDir,
-            DataRoot: dataRoot is null ? null : Path.GetFullPath(dataRoot),
+            DataRoot: resolvedDataRoot,
             ChildArguments: childArgs,
             AutoStart: autoStart,
             MaxAutoRestarts: maxAutoRestarts);
@@ -399,6 +407,7 @@ internal sealed class BotRuntimeSupervisor : IDisposable
 {
     private const int MaxBufferedLines = 40;
     private const int MaxLineLength = 240;
+    private const long DefaultMaxLogBytes = 1024 * 1024;
 
     private sealed class ChildSession
     {
@@ -440,8 +449,9 @@ internal sealed class BotRuntimeSupervisor : IDisposable
     private int _autoRestartAttempt;
     private string? _statusNote;
 
-    // Test hook for simulating stop timeout without leaving orphan processes.
+    // Test hooks for simulating stop timeout and log rotation without leaving orphan processes.
     internal Func<Process, TimeSpan, bool>? WaitForExitOverride { get; set; }
+    internal long MaxLogBytes { get; init; } = DefaultMaxLogBytes;
 
     public event Action? StateChanged;
 
@@ -479,9 +489,18 @@ internal sealed class BotRuntimeSupervisor : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || _state == SupervisorState.Stopping)
             {
                 return;
+            }
+            if (_activeSession is not null)
+            {
+                bool stillAlive = true;
+                try { stillAlive = !_activeSession.Process.HasExited; } catch { }
+                if (stillAlive || !_activeSession.ExitHandled)
+                {
+                    return;
+                }
             }
             if (expectedRestartCts is not null)
             {
@@ -495,16 +514,6 @@ internal sealed class BotRuntimeSupervisor : IDisposable
             {
                 CancelPendingRestartLocked();
                 _manualStopRequested = false;
-            }
-
-            if (_activeSession is not null)
-            {
-                bool stillAlive = true;
-                try { stillAlive = !_activeSession.Process.HasExited; } catch { }
-                if (stillAlive || !_activeSession.ExitHandled)
-                {
-                    return;
-                }
             }
 
             if (!File.Exists(_options.ExePath))
@@ -829,6 +838,14 @@ internal sealed class BotRuntimeSupervisor : IDisposable
             {
                 Directory.CreateDirectory(dir);
             }
+            if (MaxLogBytes > 0 && File.Exists(_wrapperLogPath))
+            {
+                var info = new FileInfo(_wrapperLogPath);
+                if (info.Length >= MaxLogBytes)
+                {
+                    File.Move(_wrapperLogPath, _wrapperLogPath + ".1", overwrite: true);
+                }
+            }
             File.AppendAllText(_wrapperLogPath, line + Environment.NewLine, Encoding.UTF8);
         }
         catch
@@ -964,6 +981,32 @@ internal sealed record TrayViewContext(
 
 internal static class TrayViewFormatting
 {
+    public static bool IsStopping(SupervisorSnapshot snapshot)
+        => snapshot.State == SupervisorState.Stopping;
+
+    public static bool IsChildActive(SupervisorSnapshot snapshot)
+        => snapshot.State is SupervisorState.Running or SupervisorState.Starting or SupervisorState.Stopping
+           || snapshot.ProcessId is not null;
+
+    public static string PrimaryActionLabel(SupervisorSnapshot snapshot)
+        => IsStopping(snapshot) ? "Stopping..." : (IsChildActive(snapshot) ? "Stop" : "Start");
+
+    public static void ToggleStartStop(BotRuntimeSupervisor supervisor, SupervisorSnapshot snapshot)
+    {
+        if (IsStopping(snapshot))
+        {
+            return;
+        }
+        if (IsChildActive(snapshot))
+        {
+            _ = supervisor.StopAsync();
+        }
+        else
+        {
+            supervisor.Start();
+        }
+    }
+
     public static string StateLabel(SupervisorSnapshot snapshot) => snapshot.State switch
     {
         SupervisorState.Running => $"Running (PID {snapshot.ProcessId})",
@@ -1019,8 +1062,7 @@ internal sealed class TrayFlyoutView : Component<TrayViewContext>
 
         UseEffect(() => TrayViewFormatting.Subscribe(Props.Supervisor, setSnapshot), Props.Supervisor);
 
-        bool isRunning = snapshot.State is SupervisorState.Running or SupervisorState.Starting;
-        bool isBusy = snapshot.State is SupervisorState.Stopping;
+        bool isBusy = TrayViewFormatting.IsStopping(snapshot);
         var recentTail = snapshot.RecentLines.Count > 0
             ? string.Join('\n', snapshot.RecentLines.TakeLast(3))
             : "No stdout/stderr output yet (idle)";
@@ -1034,12 +1076,8 @@ internal sealed class TrayFlyoutView : Component<TrayViewContext>
             Border(
                 TextBlock(recentTail).FontSize(11).TextWrapping(TextWrapping.Wrap)
             ).Padding(8),
-            Button(isRunning ? "Stop" : "Start", () =>
-            {
-                if (isBusy) return;
-                if (isRunning) _ = Props.Supervisor.StopAsync();
-                else Props.Supervisor.Start();
-            }).HorizontalAlignment(HorizontalAlignment.Stretch),
+            Button(TrayViewFormatting.PrimaryActionLabel(snapshot), () => TrayViewFormatting.ToggleStartStop(Props.Supervisor, snapshot))
+                .HorizontalAlignment(HorizontalAlignment.Stretch),
             Button("Restart", () =>
             {
                 if (!isBusy) _ = Props.Supervisor.RestartAsync();
@@ -1084,7 +1122,7 @@ internal sealed class StatusWindowView : Component<TrayViewContext>
 
         UseEffect(() => TrayViewFormatting.Subscribe(Props.Supervisor, setSnapshot), Props.Supervisor);
 
-        bool isRunning = snapshot.State is SupervisorState.Running or SupervisorState.Starting;
+        bool isBusy = TrayViewFormatting.IsStopping(snapshot);
         var logText = snapshot.RecentLines.Count > 0
             ? string.Join('\n', snapshot.RecentLines)
             : "(No output captured by wrapper yet)";
@@ -1097,12 +1135,11 @@ internal sealed class StatusWindowView : Component<TrayViewContext>
             TextBlock($"Working Directory: {Props.Options.WorkingDirectory}").TextWrapping(TextWrapping.Wrap),
             TextBlock($"Arguments: {string.Join(' ', Props.Options.ChildArguments)}").TextWrapping(TextWrapping.Wrap),
             HStack(8,
-                Button(isRunning ? "Stop" : "Start", () =>
+                Button(TrayViewFormatting.PrimaryActionLabel(snapshot), () => TrayViewFormatting.ToggleStartStop(Props.Supervisor, snapshot)),
+                Button("Restart", () =>
                 {
-                    if (isRunning) _ = Props.Supervisor.StopAsync();
-                    else Props.Supervisor.Start();
+                    if (!isBusy) _ = Props.Supervisor.RestartAsync();
                 }),
-                Button("Restart", () => _ = Props.Supervisor.RestartAsync()),
                 Button("Open Logs", () => TrayViewFormatting.OpenDirectoryInExplorer(Props.Options.LogDirectory)),
                 Button("Hide to Tray", () => window?.Hide()),
                 Button("Exit Tray", () => Props.ExitApplication())
@@ -1137,6 +1174,7 @@ internal static class TraySelfTest
         try
         {
             TestRequiresChildArguments();
+            TestRelativeDataRootResolvesAgainstWorkingDir();
             TestRepoDiscoveryAndExeResolution();
             TestCustomPassthroughOptions();
             TestTooltipLimit();
@@ -1145,6 +1183,7 @@ internal static class TraySelfTest
             TestMutexKeyStability();
             TestSupervisorMissingExecutable();
             TestSupervisorRealChildLifecycleAndLogDir();
+            TestSupervisorLogRotation();
             TestSupervisorStopTimeoutAndManualStopRace();
             TestExplorerArgumentListWithSpaces();
             Console.WriteLine("TRAY_WRAPPER_SELF_TEST_OK");
@@ -1159,16 +1198,48 @@ internal static class TraySelfTest
 
     private static void TestRequiresChildArguments()
     {
-        bool threw = false;
+        foreach (var badArgs in new string[][]
+        {
+            ["--no-auto-start"],
+            ["dot-exchange", "--mode", "watch"],
+            ["--unknown-flag", "--", "dot-exchange"]
+        })
+        {
+            bool threw = false;
+            try
+            {
+                TrayLaunchOptions.Parse(badArgs);
+            }
+            catch (ArgumentException)
+            {
+                threw = true;
+            }
+            Assert(threw, "invalid args without proper '--' separator throw ArgumentException");
+        }
+    }
+
+    private static void TestRelativeDataRootResolvesAgainstWorkingDir()
+    {
+        var temp = Directory.CreateTempSubdirectory("tray-rel-data-");
         try
         {
-            TrayLaunchOptions.Parse(["--no-auto-start"]);
+            var workDir = Path.Combine(temp.FullName, "repo-work");
+            var otherDir = Path.Combine(temp.FullName, "caller-cwd");
+            Directory.CreateDirectory(workDir);
+            Directory.CreateDirectory(otherDir);
+
+            var parsed = TrayLaunchOptions.Parse(
+                ["--working-dir", workDir, "--", "dot-exchange", "--data-root", "rel-data"],
+                baseDirOverride: otherDir,
+                currentDirOverride: otherDir);
+            var expectedDataRoot = Path.GetFullPath("rel-data", workDir);
+            Assert(string.Equals(parsed.DataRoot, expectedDataRoot, StringComparison.OrdinalIgnoreCase), "relative --data-root resolves against workingDir");
+            Assert(string.Equals(parsed.LogDirectory, expectedDataRoot, StringComparison.OrdinalIgnoreCase), "default log dir uses workingDir-relative dataRoot");
         }
-        catch (ArgumentException)
+        finally
         {
-            threw = true;
+            temp.Delete(recursive: true);
         }
-        Assert(threw, "missing child args throws ArgumentException");
     }
 
     private static void TestRepoDiscoveryAndExeResolution()
@@ -1325,6 +1396,35 @@ internal static class TraySelfTest
         }
     }
 
+    private static void TestSupervisorLogRotation()
+    {
+        var temp = Directory.CreateTempSubdirectory("tray-sup-rotate-");
+        try
+        {
+            var missingExe = Path.Combine(temp.FullName, "missing.exe");
+            var opts = TrayLaunchOptions.Parse([
+                "--exe", missingExe,
+                "--working-dir", temp.FullName,
+                "--log-dir", temp.FullName,
+                "--", "--version"
+            ]);
+            using var supervisor = new BotRuntimeSupervisor(opts) { MaxLogBytes = 200 };
+            for (int i = 0; i < 6; i++)
+            {
+                supervisor.Start();
+            }
+            var mainLog = Path.Combine(temp.FullName, "tray-wrapper.log");
+            var rotatedLog = Path.Combine(temp.FullName, "tray-wrapper.log.1");
+            Assert(File.Exists(mainLog), "active log file exists");
+            Assert(File.Exists(rotatedLog), "rotated backup log file exists");
+            Assert(new FileInfo(mainLog).Length < 400, "active log remains bounded after rotation");
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
+    }
+
     private static void TestSupervisorStopTimeoutAndManualStopRace()
     {
         var temp = Directory.CreateTempSubdirectory("tray-sup-stop-");
@@ -1351,6 +1451,9 @@ internal static class TraySelfTest
             supervisor.StopSync(TimeSpan.FromMilliseconds(50));
             var timedOutSnap = supervisor.Snapshot;
             Assert(timedOutSnap.State == SupervisorState.Error, "stop timeout reports Error instead of Stopped");
+            Assert(timedOutSnap.ProcessId is not null, "stop timeout retains ProcessId");
+            Assert(TrayViewFormatting.IsChildActive(timedOutSnap), "UI treats timed-out tracked child as active so Stop can be retried");
+            Assert(TrayViewFormatting.PrimaryActionLabel(timedOutSnap) == "Stop", "primary button stays Stop after timeout");
             Assert(timedOutSnap.StatusNote?.Contains("timed out", StringComparison.OrdinalIgnoreCase) == true, "stop timeout status note set");
 
             using var staleCts = new CancellationTokenSource();
@@ -1358,8 +1461,14 @@ internal static class TraySelfTest
             Assert(supervisor.Snapshot.State == SupervisorState.Error, "stale restart cannot bypass manual stop or tracked child");
 
             supervisor.WaitForExitOverride = null;
-            supervisor.StopSync(TimeSpan.FromSeconds(5));
-            Assert(supervisor.Snapshot.State == SupervisorState.Stopped, "real StopSync transitions to Stopped");
+            TrayViewFormatting.ToggleStartStop(supervisor, timedOutSnap);
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (supervisor.Snapshot.State != SupervisorState.Stopped && DateTimeOffset.UtcNow < deadline)
+            {
+                Thread.Sleep(50);
+            }
+            Assert(supervisor.Snapshot.State == SupervisorState.Stopped, "retrying Stop transitions timed-out child to Stopped");
+            Assert(TrayViewFormatting.PrimaryActionLabel(supervisor.Snapshot) == "Start", "primary button returns to Start after real stop");
         }
         finally
         {
