@@ -86,7 +86,14 @@ git submodule add https://github.com/suusanex/grok_bot_agent_harness.git harness
 
 ```powershell
 dotnet publish harness/scripts/Run-BotRuntime.cs -p:PublishAot=false --no-self-contained -o scripts/bin/dot-runtime
+dotnet publish harness/scripts/Run-BotRuntimeTray.cs -o scripts/bin/dot-runtime-tray
 pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange-params.json
+```
+
+Windows のユーザーセッションでコンソールウィンドウを出さずに `dot-exchange` をタスクトレイ常駐させる場合（Windows 10/11 と Windows App Runtime 2.x が必要）は次のように起動します。
+
+```powershell
+scripts\bin\dot-runtime-tray\Run-BotRuntimeTray.exe -- dot-exchange --data-root C:\path\to\data --remote https://github.com/<owner>/<repo>.git --branch main --mode watch --fallback-seconds 0
 ```
 
 ## ディレクトリ構成
@@ -94,6 +101,8 @@ pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange
 | パス | 内容 |
 | --- | --- |
 | `scripts/Run-BotRuntime.cs` | 共通 Runtime のエントリポイント（File-based app） |
+| `scripts/Run-BotRuntimeTray.cs` | Windows タスクトレイランチャーのエントリポイント（`Microsoft.UI.Reactor`、File-based app） |
+| `scripts/bot-runtime-tray/` | タスクトレイランチャー本体（`TrayOptions`, `BotRuntimeSupervisor`, `TrayUi`, `TraySelfTest`） |
 | `scripts/bot-runtime/` | Runtime 本体（`Definitions`, `Outreach`, `DotExchange`, `Publisher`, `Host`, `AgentAdapter`, `MemoryDiff`, `SelfTest` 等） |
 | `scripts/Invoke-DotRuntime.ps1` | 事前ビルド済み Runtime DLL を起動するホスト用ラッパー |
 | `scripts/Render-DotApply.ps1` | `templates/dot-apply-in-chat.md` とパラメータ JSON から Dot 設定指示を生成 |
