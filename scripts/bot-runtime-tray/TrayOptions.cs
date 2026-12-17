@@ -234,15 +234,48 @@ internal static class TrayRestartPolicy
 internal static class TrayConsoleHelper
 {
     private const uint AttachParentProcess = 0xFFFFFFFF;
+    private const uint MbOk = 0x00000000;
+    private const uint MbIconError = 0x00000010;
+    private const uint MbSetForeground = 0x00010000;
+    private const uint MbTopMost = 0x00040000;
+
+    internal static Action<string, string>? ErrorDialogOverride { get; set; }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(uint dwProcessId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(nint hWnd, string text, string caption, uint type);
 
     public static void AttachParentConsoleIfInteractive()
     {
         if (!Console.IsOutputRedirected)
         {
             AttachConsole(AttachParentProcess);
+        }
+    }
+
+    public static void NotifyFatalError(string title, string message, string prefix = "BOT_RUNTIME_TRAY_FATAL")
+    {
+        AttachParentConsoleIfInteractive();
+        Console.Error.WriteLine($"{prefix}: {message}");
+
+        if (ErrorDialogOverride is not null)
+        {
+            ErrorDialogOverride(title, message);
+            return;
+        }
+
+        if (!Console.IsErrorRedirected)
+        {
+            try
+            {
+                _ = MessageBoxW(0, message, title, MbOk | MbIconError | MbSetForeground | MbTopMost);
+            }
+            catch
+            {
+                // Ignore UI dialog failures during shutdown.
+            }
         }
     }
 }

@@ -46,30 +46,45 @@ try
 }
 catch (Exception ex)
 {
-    TrayConsoleHelper.AttachParentConsoleIfInteractive();
-    Console.Error.WriteLine("BOT_RUNTIME_TRAY_INVALID_ARGS: " + ex.Message);
-    Console.Error.WriteLine(TrayLaunchOptions.Usage());
+    TrayConsoleHelper.NotifyFatalError(
+        "BotRuntime Tray - Invalid Arguments",
+        ex.Message + Environment.NewLine + Environment.NewLine + TrayLaunchOptions.Usage(),
+        prefix: "BOT_RUNTIME_TRAY_INVALID_ARGS");
     return 2;
 }
 
-using var instanceMutex = TraySingleInstance.TryAcquire(options, out var acquired);
-if (!acquired)
+BotRuntimeSupervisor? supervisor = null;
+try
 {
+    using var instanceMutex = TraySingleInstance.TryAcquire(options, out var acquired);
+    if (!acquired)
+    {
+        return 0;
+    }
+
+    supervisor = new BotRuntimeSupervisor(options);
+
+    AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+    {
+        try { supervisor.StopSync(TimeSpan.FromSeconds(3)); } catch { }
+    };
+
+    ReactorApp.ShutdownPolicy = ShutdownPolicy.OnLastSurfaceClosed;
+    ReactorApp.Run(_ =>
+    {
+        var controller = new TrayUiController(supervisor, options);
+        controller.Initialize();
+    });
+
     return 0;
 }
-
-using var supervisor = new BotRuntimeSupervisor(options);
-
-AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+catch (Exception ex)
 {
-    try { supervisor.StopSync(TimeSpan.FromSeconds(3)); } catch { }
-};
-
-ReactorApp.ShutdownPolicy = ShutdownPolicy.OnLastSurfaceClosed;
-ReactorApp.Run(_ =>
+    try { supervisor?.LogDiagnostic("fatal", ex.ToString()); } catch { }
+    TrayConsoleHelper.NotifyFatalError(options.Title, $"Unexpected error: {ex.Message}");
+    return 1;
+}
+finally
 {
-    var controller = new TrayUiController(supervisor, options);
-    controller.Initialize();
-});
-
-return 0;
+    supervisor?.Dispose();
+}

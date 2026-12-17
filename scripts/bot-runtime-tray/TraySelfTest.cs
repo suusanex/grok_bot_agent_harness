@@ -24,6 +24,9 @@ internal static class TraySelfTest
             TestSupervisorLogRotation();
             TestSupervisorStopTimeoutAndManualStopRace();
             TestExplorerArgumentListWithSpaces();
+            TestFatalErrorDialogHook();
+            TestDiagnosticLogEntry();
+            TestNativeWindowHelperMissingHandle();
             Console.WriteLine("TRAY_WRAPPER_SELF_TEST_OK");
             return 0;
         }
@@ -328,6 +331,58 @@ internal static class TraySelfTest
         {
             temp.Delete(recursive: true);
         }
+    }
+
+    private static void TestFatalErrorDialogHook()
+    {
+        string? capturedTitle = null;
+        string? capturedMessage = null;
+        try
+        {
+            TrayConsoleHelper.ErrorDialogOverride = (t, m) =>
+            {
+                capturedTitle = t;
+                capturedMessage = m;
+            };
+            TrayConsoleHelper.NotifyFatalError("Test Title", "Test failure details");
+            Assert(capturedTitle == "Test Title", "fatal error hook captures title");
+            Assert(capturedMessage == "Test failure details", "fatal error hook captures message");
+        }
+        finally
+        {
+            TrayConsoleHelper.ErrorDialogOverride = null;
+        }
+    }
+
+    private static void TestDiagnosticLogEntry()
+    {
+        var temp = Directory.CreateTempSubdirectory("tray-diag-");
+        try
+        {
+            var opts = TrayLaunchOptions.Parse([
+                "--exe", Path.Combine(temp.FullName, "Run-BotRuntime.exe"),
+                "--working-dir", temp.FullName,
+                "--log-dir", temp.FullName,
+                "--", "--version"
+            ]);
+            using var supervisor = new BotRuntimeSupervisor(opts);
+            supervisor.LogDiagnostic("ui", "probe-ui-event");
+            var logPath = Path.Combine(temp.FullName, "tray-wrapper.log");
+            Assert(File.Exists(logPath), "diagnostic log creates wrapper log");
+            Assert(File.ReadAllText(logPath).Contains("[ui] probe-ui-event", StringComparison.Ordinal), "diagnostic entry persisted");
+        }
+        finally
+        {
+            temp.Delete(recursive: true);
+        }
+    }
+
+    private static void TestNativeWindowHelperMissingHandle()
+    {
+        var hwnd = TrayNativeWindowHelper.FindOwnWindowByTitle(Environment.ProcessId, "NonExistentTrayWindow_" + Guid.NewGuid().ToString("N"));
+        Assert(hwnd == 0, "missing window returns 0");
+        Assert(!TrayNativeWindowHelper.BringToFront(0, topMost: true), "BringToFront(0) returns false safely");
+        Assert(!TrayNativeWindowHelper.IsTopMost(0), "IsTopMost(0) returns false safely");
     }
 
     private static void Assert(bool condition, string message)

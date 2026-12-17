@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Reactor;
 using Microsoft.UI.Reactor.Core;
 using Microsoft.UI.Xaml;
@@ -87,6 +88,126 @@ internal static class TrayAssets
     }
 }
 
+internal static class TrayNativeWindowHelper
+{
+    private const int GwlExStyle = -20;
+    private const int WsExTopMost = 0x00000008;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpShowWindow = 0x0040;
+    private static readonly nint HwndTopMost = -1;
+    private static readonly nint HwndTop = 0;
+
+    public static nint FindOwnWindowByTitle(int processId, string title)
+    {
+        if (string.IsNullOrEmpty(title))
+        {
+            return 0;
+        }
+        nint cursor = 0;
+        while (true)
+        {
+            cursor = FindWindowExW(0, cursor, null, title);
+            if (cursor == 0)
+            {
+                return 0;
+            }
+            GetWindowThreadProcessId(cursor, out uint pid);
+            if (pid == processId)
+            {
+                return cursor;
+            }
+        }
+    }
+
+    public static bool IsTopMost(nint hwnd)
+        => hwnd != 0 && (GetWindowLongW(hwnd, GwlExStyle) & WsExTopMost) != 0;
+
+    public static bool BringToFront(nint hwnd, bool topMost)
+    {
+        if (hwnd == 0)
+        {
+            return false;
+        }
+
+        SetWindowPos(hwnd, topMost ? HwndTopMost : HwndTop, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+        BringWindowToTop(hwnd);
+        if (SetForegroundWindow(hwnd))
+        {
+            return true;
+        }
+
+        // Tray clicks come from Explorer, so Windows may block foreground activation unless thread input is attached briefly.
+        nint fg = GetForegroundWindow();
+        if (fg != 0 && fg != hwnd)
+        {
+            uint fgTid = GetWindowThreadProcessId(fg, out _);
+            uint curTid = GetCurrentThreadId();
+            if (fgTid != 0 && fgTid != curTid && AttachThreadInput(curTid, fgTid, true))
+            {
+                try
+                {
+                    SetWindowPos(hwnd, topMost ? HwndTopMost : HwndTop, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+                    BringWindowToTop(hwnd);
+                    return SetForegroundWindow(hwnd);
+                }
+                finally
+                {
+                    AttachThreadInput(curTid, fgTid, false);
+                }
+            }
+        }
+        return GetForegroundWindow() == hwnd;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint FindWindowExW(nint parent, nint childAfter, string? cls, string? title);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLongW(nint hWnd, int nIndex);
+}
+
+internal sealed class ReactorTraceListener : TraceListener
+{
+    private readonly BotRuntimeSupervisor _supervisor;
+
+    public ReactorTraceListener(BotRuntimeSupervisor supervisor)
+    {
+        _supervisor = supervisor;
+    }
+
+    public override void Write(string? message)
+    {
+        if (!string.IsNullOrWhiteSpace(message) && message.Contains("[Reactor]", StringComparison.Ordinal))
+        {
+            _supervisor.LogDiagnostic("reactor", message.Trim());
+        }
+    }
+
+    public override void WriteLine(string? message) => Write(message);
+}
+
 internal sealed class TrayUiController
 {
     private static readonly WindowKey TrayKey = WindowKey.Of("bot-runtime-tray");
@@ -96,6 +217,7 @@ internal sealed class TrayUiController
     private readonly TrayLaunchOptions _options;
     private ReactorTrayIcon? _tray;
     private SupervisorState? _lastIconState;
+    private ReactorTraceListener? _traceListener;
 
     public TrayUiController(BotRuntimeSupervisor supervisor, TrayLaunchOptions options)
     {
@@ -105,6 +227,9 @@ internal sealed class TrayUiController
 
     public void Initialize()
     {
+        _traceListener = new ReactorTraceListener(_supervisor);
+        Trace.Listeners.Add(_traceListener);
+
         var snapshot = _supervisor.Snapshot;
         _lastIconState = snapshot.State;
         _tray = ReactorApp.OpenTrayIcon(new TrayIconSpec(
@@ -112,13 +237,15 @@ internal sealed class TrayUiController
             Tooltip: TrayAssets.FormatTooltip(_options.Title, snapshot),
             Key: TrayKey));
 
-        _tray.Click += (_, _) => OpenFlyout();
-        _tray.RightClick += (_, _) => OpenFlyout();
+        _tray.Click += (_, _) => OpenFlyout("left-click");
+        _tray.RightClick += (_, _) => OpenFlyout("right-click");
 
         _supervisor.StateChanged += () =>
         {
             ReactorApp.UIDispatcher?.TryEnqueue(SyncTrayShell);
         };
+
+        _supervisor.LogDiagnostic("ui", $"tray icon registered id={_tray.Id}");
 
         if (_options.AutoStart)
         {
@@ -148,39 +275,81 @@ internal sealed class TrayUiController
         }
     }
 
-    private void OpenFlyout()
+    private void OpenFlyout(string trigger)
     {
         if (_tray is null)
         {
             return;
         }
-        _tray.ShowFlyout(Component<TrayFlyoutView, TrayViewContext>(new TrayViewContext(_supervisor, _options, _tray, OpenStatusWindow, ExitApplication)));
+        try
+        {
+            _supervisor.LogDiagnostic("ui", $"open flyout ({trigger})");
+            _tray.ShowFlyout(Component<TrayFlyoutView, TrayViewContext>(new TrayViewContext(_supervisor, _options, _tray, OpenStatusWindow, ExitApplication)));
+
+            // Work around Microsoft.UI.Reactor 0.1.0-preview.18 not applying WS_EX_TOPMOST/foreground activation on tray flyouts.
+            var hwnd = TrayNativeWindowHelper.FindOwnWindowByTitle(Environment.ProcessId, "ReactorTrayFlyout");
+            if (hwnd != 0)
+            {
+                bool fg = TrayNativeWindowHelper.BringToFront(hwnd, topMost: true);
+                _supervisor.LogDiagnostic("ui", $"flyout shown hwnd=0x{hwnd:X} topmost={TrayNativeWindowHelper.IsTopMost(hwnd)} fg={fg}");
+            }
+            else
+            {
+                _supervisor.LogDiagnostic("ui", "flyout hwnd not found after ShowFlyout");
+            }
+        }
+        catch (Exception ex)
+        {
+            _supervisor.LogDiagnostic("ui-error", $"OpenFlyout failed: {ex}");
+        }
     }
 
     private void OpenStatusWindow()
     {
-        var existing = ReactorApp.FindWindow(StatusWindowKey);
-        if (existing is not null)
+        try
         {
-            existing.Show();
-            existing.Activate();
-            return;
-        }
-
-        ReactorApp.OpenWindow(
-            new WindowSpec
+            _supervisor.LogDiagnostic("ui", "open status window");
+            var existing = ReactorApp.FindWindow(StatusWindowKey);
+            if (existing is not null)
             {
-                Key = StatusWindowKey,
-                Title = _options.Title,
-                Width = 720,
-                Height = 520,
-                Icon = TrayAssets.CreateStatusIcon(_supervisor.Snapshot.State)
-            },
-            _ => Component<StatusWindowView, TrayViewContext>(new TrayViewContext(_supervisor, _options, _tray, OpenStatusWindow, ExitApplication)));
+                existing.Show();
+                existing.Activate();
+            }
+            else
+            {
+                ReactorApp.OpenWindow(
+                    new WindowSpec
+                    {
+                        Key = StatusWindowKey,
+                        Title = _options.Title,
+                        Width = 720,
+                        Height = 520,
+                        Icon = TrayAssets.CreateStatusIcon(_supervisor.Snapshot.State)
+                    },
+                    _ => Component<StatusWindowView, TrayViewContext>(new TrayViewContext(_supervisor, _options, _tray, OpenStatusWindow, ExitApplication)));
+            }
+
+            var hwnd = TrayNativeWindowHelper.FindOwnWindowByTitle(Environment.ProcessId, _options.Title);
+            if (hwnd != 0)
+            {
+                TrayNativeWindowHelper.BringToFront(hwnd, topMost: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            _supervisor.LogDiagnostic("ui-error", $"OpenStatusWindow failed: {ex}");
+        }
     }
 
     private void ExitApplication()
     {
+        _supervisor.LogDiagnostic("ui", "exit requested");
+        if (_traceListener is not null)
+        {
+            Trace.Listeners.Remove(_traceListener);
+            _traceListener.Dispose();
+            _traceListener = null;
+        }
         _tray?.HideFlyout();
         _supervisor.Dispose();
         _tray?.Close();

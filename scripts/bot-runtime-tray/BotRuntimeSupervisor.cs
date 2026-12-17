@@ -480,6 +480,22 @@ internal sealed class BotRuntimeSupervisor : IDisposable
         }
     }
 
+    public void LogDiagnostic(string category, string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            AppendLineLocked($"[{category}] {message}");
+        }
+    }
+
     private void NotifyChanged() => StateChanged?.Invoke();
 
     public void Dispose()
