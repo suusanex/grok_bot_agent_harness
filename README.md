@@ -100,7 +100,14 @@ In your consumer repository, prepare:
 
 ```powershell
 dotnet publish harness/scripts/Run-BotRuntime.cs -p:PublishAot=false --no-self-contained -o scripts/bin/dot-runtime
+dotnet publish harness/scripts/Run-BotRuntimeTray.cs -o scripts/bin/dot-runtime-tray
 pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange-params.json
+```
+
+To run `dot-exchange` from the Windows system tray without a console window (requires Windows 10/11 with Windows App Runtime 2.x):
+
+```powershell
+scripts\bin\dot-runtime-tray\Run-BotRuntimeTray.exe -- dot-exchange --data-root C:\path\to\data --remote https://github.com/<owner>/<repo>.git --branch main --mode watch --fallback-seconds 0
 ```
 
 ## Directory Structure
@@ -108,6 +115,7 @@ pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange
 | Path | Description |
 | --- | --- |
 | `scripts/Run-BotRuntime.cs` | Entry point for the shared runtime (C# file-based app) |
+| `scripts/Run-BotRuntimeTray.cs` | Windows system-tray launcher for running `Run-BotRuntime.exe` without a console window (`Microsoft.UI.Reactor`) |
 | `scripts/bot-runtime/` | Core runtime modules (`Definitions`, `Outreach`, `DotExchange`, `Publisher`, `Host`, `AgentAdapter`, `MemoryDiff`, `SelfTest`, etc.) |
 | `scripts/Invoke-DotRuntime.ps1` | Host wrapper script for launching the pre-published runtime DLL |
 | `scripts/Render-DotApply.ps1` | Generates Dot setup instructions from `templates/dot-apply-in-chat.md` and parameter JSON |
