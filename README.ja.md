@@ -101,7 +101,8 @@ scripts\bin\dot-runtime-tray\Run-BotRuntimeTray.exe -- dot-exchange --data-root 
 | パス | 内容 |
 | --- | --- |
 | `scripts/Run-BotRuntime.cs` | 共通 Runtime のエントリポイント（File-based app） |
-| `scripts/Run-BotRuntimeTray.cs` | `Run-BotRuntime.exe` をコンソール非表示で監視・操作する Windows タスクトレイランチャー（`Microsoft.UI.Reactor`） |
+| `scripts/Run-BotRuntimeTray.cs` | Windows タスクトレイランチャーのエントリポイント（`Microsoft.UI.Reactor`、File-based app） |
+| `scripts/bot-runtime-tray/` | タスクトレイランチャー本体（`TrayOptions`, `BotRuntimeSupervisor`, `TrayUi`, `TraySelfTest`） |
 | `scripts/bot-runtime/` | Runtime 本体（`Definitions`, `Outreach`, `DotExchange`, `Publisher`, `Host`, `AgentAdapter`, `MemoryDiff`, `SelfTest` 等） |
 | `scripts/Invoke-DotRuntime.ps1` | 事前ビルド済み Runtime DLL を起動するホスト用ラッパー |
 | `scripts/Render-DotApply.ps1` | `templates/dot-apply-in-chat.md` とパラメータ JSON から Dot 設定指示を生成 |

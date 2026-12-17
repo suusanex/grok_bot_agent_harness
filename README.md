@@ -115,7 +115,8 @@ scripts\bin\dot-runtime-tray\Run-BotRuntimeTray.exe -- dot-exchange --data-root 
 | Path | Description |
 | --- | --- |
 | `scripts/Run-BotRuntime.cs` | Entry point for the shared runtime (C# file-based app) |
-| `scripts/Run-BotRuntimeTray.cs` | Windows system-tray launcher for running `Run-BotRuntime.exe` without a console window (`Microsoft.UI.Reactor`) |
+| `scripts/Run-BotRuntimeTray.cs` | Entry point for the Windows system-tray launcher (`Microsoft.UI.Reactor`, file-based app) |
+| `scripts/bot-runtime-tray/` | Tray launcher modules (`TrayOptions`, `BotRuntimeSupervisor`, `TrayUi`, `TraySelfTest`) |
 | `scripts/bot-runtime/` | Core runtime modules (`Definitions`, `Outreach`, `DotExchange`, `Publisher`, `Host`, `AgentAdapter`, `MemoryDiff`, `SelfTest`, etc.) |
 | `scripts/Invoke-DotRuntime.ps1` | Host wrapper script for launching the pre-published runtime DLL |
 | `scripts/Render-DotApply.ps1` | Generates Dot setup instructions from `templates/dot-apply-in-chat.md` and parameter JSON |
