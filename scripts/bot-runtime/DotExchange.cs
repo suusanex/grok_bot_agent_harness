@@ -414,7 +414,7 @@ static class DotExchange
 
         string bot, trigger, eventKey, text;
         string? replyTo, timeoutStr = null;
-        var requestReceivedAtUtc = new DateTimeOffset(File.GetCreationTimeUtc(requestPath), TimeSpan.Zero).ToString("O");
+        var requestReceivedAtUtc = ReadRequestReceivedAt(requestPath) ?? DateTimeOffset.UtcNow.ToString("O");
         try
         {
             JsonObject req;
@@ -438,13 +438,6 @@ static class DotExchange
             catch (RuntimeFailure ex) { throw new RuntimeFailure("invalid_request", ex.Message); }
             if (string.IsNullOrWhiteSpace(replyTo)) replyTo = null;
 
-            // received_at_utc is report-only metadata; an unusable value falls back to the request file time instead of rejecting the request.
-            var receivedAt = JsonHelp.OptionalString(req, "received_at_utc");
-            if (!string.IsNullOrWhiteSpace(receivedAt)
-                && Regex.IsMatch(receivedAt, @"(?:[zZ]|[+-]\d{2}:\d{2})\z")
-                && DateTimeOffset.TryParse(receivedAt, System.Globalization.CultureInfo.InvariantCulture,
-                    System.Globalization.DateTimeStyles.None, out var parsedReceivedAt))
-                requestReceivedAtUtc = parsedReceivedAt.ToUniversalTime().ToString("O");
 
             if (req.TryGetPropertyValue("timeout_seconds", out var timeoutNode) && timeoutNode is not null)
             {
@@ -727,6 +720,30 @@ static class DotExchange
         return response;
     }
 
+    // received_at_utc is report-only metadata; an unusable value or type falls back to the request file time.
+    private static string? ReadRequestReceivedAt(string requestPath)
+    {
+        if (!File.Exists(requestPath)) return null;
+        try
+        {
+            if (JsonNode.Parse(File.ReadAllText(requestPath)) is JsonObject req
+                && req["received_at_utc"] is JsonValue value && value.TryGetValue<string>(out var raw)
+                && Regex.IsMatch(raw, @"(?:[zZ]|[+-]\d{2}:\d{2})\z")
+                && DateTimeOffset.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var parsed))
+                return parsed.ToUniversalTime().ToString("O");
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException) { }
+        return new DateTimeOffset(File.GetCreationTimeUtc(requestPath), TimeSpan.Zero).ToString("O");
+    }
+
+    private static void FillMissingReceivedAt(JsonObject response, string responsePath)
+    {
+        if (response["received_at_utc"] is not null) return;
+        var receivedAt = ReadRequestReceivedAt(Path.Combine(Path.GetDirectoryName(responsePath)!, "request.json"));
+        if (receivedAt is not null) response["received_at_utc"] = receivedAt;
+    }
+
     private static void AddRuntimeMetadata(JsonObject response, Outreach.EventSnapshot snapshot)
     {
         response["received_at_utc"] = snapshot.RequestReceivedAtUtc;
@@ -758,6 +775,7 @@ static class DotExchange
 
     private static void WriteResponseAtomic(string responsePath, string logPath, string reqKey, JsonObject response)
     {
+        FillMissingReceivedAt(response, responsePath);
         WriteTextAtomic(responsePath, JsonHelp.Write(response));
         AppendLog(logPath, new JsonObject
         {
@@ -845,25 +863,7 @@ static class DotExchange
             AddRuntimeMetadata(json, snapshot);
             json["delivery_status"] = snapshot.DeliveryStatus;
         }
-        else
-        {
-            var requestPath = Path.Combine(Path.GetDirectoryName(responsePath)!, "request.json");
-            string? receivedAt = null;
-            if (File.Exists(requestPath))
-            {
-                try
-                {
-                    var rawReceivedAt = JsonHelp.OptionalString(JsonHelp.ParseObject(File.ReadAllText(requestPath)), "received_at_utc");
-                    if (rawReceivedAt is not null && Regex.IsMatch(rawReceivedAt, @"(?:[zZ]|[+-]\d{2}:\d{2})\z")
-                        && DateTimeOffset.TryParse(rawReceivedAt, System.Globalization.CultureInfo.InvariantCulture,
-                            System.Globalization.DateTimeStyles.None, out var parsedReceivedAt))
-                        receivedAt = parsedReceivedAt.ToUniversalTime().ToString("O");
-                }
-                catch (Exception ex) when (ex is System.Text.Json.JsonException or RuntimeFailure) { }
-                receivedAt ??= new DateTimeOffset(File.GetCreationTimeUtc(requestPath), TimeSpan.Zero).ToString("O");
-            }
-            if (receivedAt is not null) json["received_at_utc"] = receivedAt;
-        }
+        FillMissingReceivedAt(json, responsePath);
         if (retryCount > 0)
             json["retry_count"] = retryCount;
         if (watchRetriesExhausted)
@@ -1005,6 +1005,18 @@ static class DotExchange
         Expect(looseTime["state"]?.GetValue<string>() == "finished"
             && looseTime["received_at_utc"]?.GetValue<string>() is { Length: > 0 } fallbackTime && fallbackTime != "2026-12-12T08:09:10",
             "unusable report-only received_at_utc blocked the request: " + looseTime.ToJsonString());
+
+        var numericTimeKey = fx.ReqKey(bot, "numeric-received-at");
+        WriteTextAtomic(Path.Combine(fx.ExchangeDir, numericTimeKey, "request.json"), new JsonObject
+        {
+            ["bot"] = bot, ["trigger"] = "routine", ["event"] = "numeric-received-at", ["text"] = "numeric timestamp",
+            ["received_at_utc"] = 1234
+        }.ToJsonString());
+        await fx.ScanAsync(round => fx.CommitCompleteAsync(round, "quiet", "processed despite numeric timestamp"));
+        var numericTime = fx.ReadResponse(numericTimeKey);
+        Expect(numericTime["state"]?.GetValue<string>() == "finished"
+            && numericTime["received_at_utc"]?.GetValue<string>() is { Length: > 0 },
+            "non-string report-only received_at_utc blocked the request: " + numericTime.ToJsonString());
 
         var committedKey = fx.ReqKey(bot, "committed-before-quota");
         fx.WriteRequest(bot, "routine", "committed-before-quota", "committed turn", receivedAtUtc: receivedAt);

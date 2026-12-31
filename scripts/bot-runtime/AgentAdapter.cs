@@ -153,8 +153,21 @@ static class AgentAdapter
             }
             else
             {
-                executable = pathEntries.Select(entry => Path.Combine(entry, "copilot.exe")).FirstOrDefault(File.Exists)
-                    ?? throw new RuntimeFailure("agent_exit", "GitHub Copilot CLI is missing from PATH.");
+                var exe = pathEntries.Select(entry => Path.Combine(entry, "copilot.exe")).FirstOrDefault(File.Exists);
+                var shim = exe is null ? pathEntries.Select(entry => Path.Combine(entry, "copilot.ps1")).FirstOrDefault(File.Exists) : null;
+                if (exe is not null)
+                {
+                    executable = exe;
+                }
+                else if (shim is not null)
+                {
+                    executable = "pwsh";
+                    prefixArgs.AddRange(["-NoProfile", "-NonInteractive", "-File", shim]);
+                }
+                else
+                {
+                    throw new RuntimeFailure("agent_exit", "GitHub Copilot CLI is missing from PATH.");
+                }
             }
         }
 
