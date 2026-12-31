@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 
 namespace BotRuntime;
@@ -37,6 +38,9 @@ static class DotExchange
         var mode = flags.GetValueOrDefault("mode", "once");
         if (mode is not ("once" or "watch"))
             throw new RuntimeFailure("usage", "Expected --mode once or watch");
+        var requestKey = flags.GetValueOrDefault("request-key");
+        if (requestKey is not null && (mode != "once" || !Regex.IsMatch(requestKey, @"\A[a-f0-9]{64}\z")))
+            throw new RuntimeFailure("usage", "Expected a 64-digit lowercase hex --request-key in once mode.");
         var openclawAgent = flags.GetValueOrDefault("openclaw-agent");
 
         var fallbackSeconds = 300;
@@ -88,6 +92,15 @@ static class DotExchange
 
             if (mode == "once")
             {
+                if (requestKey is not null)
+                {
+                    var directory = Path.Combine(exchangeDir, requestKey);
+                    if (!File.Exists(Path.Combine(directory, "request.json")))
+                        throw new RuntimeFailure("invalid_request", "The specified exchange request does not exist.");
+                    var scan = await ProcessDirectoryAsync(catalog, directory, dataRoot, remote, branch, allowedBots,
+                        logPath, launch, openclawAgent, isWatchMode: false, retryDelays);
+                    return new JsonObject { ["status"] = scan.Outcome.ToString().ToLowerInvariant(), ["mode"] = mode };
+                }
                 var (summary, _) = await ScanOnceAsync(catalog, dataRoot, remote, branch, exchangeDir, allowedBots, logPath, launch, openclawAgent, isWatchMode: false, retryDelays);
                 summary["status"] = "ok";
                 summary["mode"] = "once";
@@ -401,6 +414,7 @@ static class DotExchange
 
         string bot, trigger, eventKey, text;
         string? replyTo, timeoutStr = null;
+        var requestReceivedAtUtc = new DateTimeOffset(File.GetCreationTimeUtc(requestPath), TimeSpan.Zero).ToString("O");
         try
         {
             JsonObject req;
@@ -423,6 +437,14 @@ static class DotExchange
             try { replyTo = JsonHelp.OptionalString(req, "reply_to"); }
             catch (RuntimeFailure ex) { throw new RuntimeFailure("invalid_request", ex.Message); }
             if (string.IsNullOrWhiteSpace(replyTo)) replyTo = null;
+
+            // received_at_utc is report-only metadata; an unusable value falls back to the request file time instead of rejecting the request.
+            var receivedAt = JsonHelp.OptionalString(req, "received_at_utc");
+            if (!string.IsNullOrWhiteSpace(receivedAt)
+                && Regex.IsMatch(receivedAt, @"(?:[zZ]|[+-]\d{2}:\d{2})\z")
+                && DateTimeOffset.TryParse(receivedAt, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var parsedReceivedAt))
+                requestReceivedAtUtc = parsedReceivedAt.ToUniversalTime().ToString("O");
 
             if (req.TryGetPropertyValue("timeout_seconds", out var timeoutNode) && timeoutNode is not null)
             {
@@ -472,26 +494,49 @@ static class DotExchange
                 ["bot"] = bot,
                 ["event"] = eventKey
             };
+            var agentPlan = catalog.GetBot(bot).AgentPlan;
             var startFlags = new Dictionary<string, string>(commonFlags, StringComparer.Ordinal)
             {
-                ["backend"] = "openclaw",
                 ["trigger"] = trigger,
-                ["text-file"] = intakeInputPath
+                ["text-file"] = intakeInputPath,
+                ["request-received-at-utc"] = requestReceivedAtUtc
             };
+            if (snapshot.Phase == "new") startFlags["backend"] = agentPlan?.Primary.Provider ?? "openclaw";
+            if (snapshot.Phase == "new" && agentPlan is not null)
+            {
+                startFlags["model"] = agentPlan.Primary.Model ?? "";
+                startFlags["reasoning-effort"] = agentPlan.Primary.ReasoningEffort ?? "";
+                startFlags["fallback-backend"] = agentPlan.Secondary?.Provider ?? "";
+                startFlags["fallback-model"] = agentPlan.Secondary?.Model ?? "";
+                startFlags["fallback-reasoning-effort"] = agentPlan.Secondary?.ReasoningEffort ?? "";
+            }
             if (replyTo is not null) startFlags["reply-to"] = replyTo;
             if (timeoutStr is not null) startFlags["timeout-seconds"] = timeoutStr;
-            if (openclawAgent is not null) startFlags["openclaw-agent"] = openclawAgent;
+            if (agentPlan is null && openclawAgent is not null) startFlags["openclaw-agent"] = openclawAgent;
 
             JsonObject response;
             switch (snapshot.Phase)
             {
                 case "finished":
-                    response = BuildFinished(snapshot.EventId, snapshot.Step, snapshot.Outcome, snapshot.OperationId, snapshot.DeliveryStatus, snapshot.DeliveryReference);
+                    response = BuildFinished(snapshot);
                     WriteResponseAtomic(responsePath, logPath, reqKey, response);
                     return new(DirectoryOutcome.Processed, null);
 
-                case "duplicate_limit":
                 case "agent_failed":
+                {
+                    currentStage = "recover";
+                    var failureCode = snapshot.AgentFailureCode ?? snapshot.Phase;
+                    var failureMessage = failureCode switch
+                    {
+                        "quota_exhausted" => "The selected CLI reported an explicit usage-limit rejection before work; no further fallback was available.",
+                        "agent_timeout" => "The selected CLI invocation timed out and was not retried.",
+                        _ => "The selected CLI failed; no automatic retry was attempted."
+                    };
+                    WriteError(responsePath, logPath, reqKey, "recover", failureCode, failureMessage, snapshot);
+                    return new(DirectoryOutcome.Error, null);
+                }
+
+                case "duplicate_limit":
                 case "decision_missing":
                 case "interrupted_judgment":
                     currentStage = "recover";
@@ -648,7 +693,7 @@ static class DotExchange
         if (status == "finished")
         {
             var outcome = result["outcome"]?.GetValue<string>() ?? snapshot.Outcome;
-            return BuildFinished(snapshot.EventId, snapshot.Step, outcome, snapshot.OperationId, snapshot.DeliveryStatus, snapshot.DeliveryReference);
+            return BuildFinished(snapshot with { Outcome = outcome });
         }
         throw new RuntimeFailure("unexpected_status", "Unexpected Outreach response status: " + (status ?? "(null)"));
     }
@@ -665,23 +710,37 @@ static class DotExchange
         ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
     };
 
-    private static JsonObject BuildFinished(
-        string eventId,
-        int step,
-        string? outcome,
-        string? lastOperationId,
-        string? deliveryStatus,
-        string? deliveryReference) => new()
+    private static JsonObject BuildFinished(Outreach.EventSnapshot snapshot)
     {
-        ["state"] = "finished",
-        ["event_id"] = eventId,
-        ["step"] = step,
-        ["outcome"] = outcome is null ? null : JsonValue.Create(outcome),
-        ["last_operation_id"] = lastOperationId is null ? null : JsonValue.Create(lastOperationId),
-        ["delivery_status"] = deliveryStatus is null ? null : JsonValue.Create(deliveryStatus),
-        ["delivery_reference"] = deliveryReference is null ? null : JsonValue.Create(deliveryReference),
-        ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
-    };
+        var response = new JsonObject
+        {
+            ["state"] = "finished",
+            ["event_id"] = snapshot.EventId,
+            ["step"] = snapshot.Step,
+            ["outcome"] = snapshot.Outcome,
+            ["last_operation_id"] = snapshot.OperationId,
+            ["delivery_status"] = snapshot.DeliveryStatus,
+            ["delivery_reference"] = snapshot.DeliveryReference,
+            ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
+        };
+        AddRuntimeMetadata(response, snapshot);
+        return response;
+    }
+
+    private static void AddRuntimeMetadata(JsonObject response, Outreach.EventSnapshot snapshot)
+    {
+        response["received_at_utc"] = snapshot.RequestReceivedAtUtc;
+        response["primary_provider"] = snapshot.PrimaryBackend ?? snapshot.Backend;
+        response["primary_model"] = snapshot.PrimaryModel;
+        response["primary_reasoning_effort"] = snapshot.PrimaryReasoningEffort;
+        response["selected_provider"] = snapshot.Backend;
+        response["selected_model"] = snapshot.Model;
+        response["reasoning_effort"] = snapshot.ReasoningEffort;
+        response["fallback_reason"] = snapshot.FallbackReason;
+        response["agent_failure_code"] = snapshot.AgentFailureCode;
+        response["runtime_turn_committed"] = snapshot.RuntimeTurnCommitted;
+        response["external_effects"] = snapshot.ExternalEffects.DeepClone();
+    }
 
     private static void WriteProcessing(string responsePath, string eventId, string stage, int step, string? operationId)
     {
@@ -781,6 +840,30 @@ static class DotExchange
             ["gateway_session_key"] = snapshot?.GatewaySessionKey is null ? null : JsonValue.Create(snapshot.GatewaySessionKey),
             ["updated_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
         };
+        if (snapshot is not null)
+        {
+            AddRuntimeMetadata(json, snapshot);
+            json["delivery_status"] = snapshot.DeliveryStatus;
+        }
+        else
+        {
+            var requestPath = Path.Combine(Path.GetDirectoryName(responsePath)!, "request.json");
+            string? receivedAt = null;
+            if (File.Exists(requestPath))
+            {
+                try
+                {
+                    var rawReceivedAt = JsonHelp.OptionalString(JsonHelp.ParseObject(File.ReadAllText(requestPath)), "received_at_utc");
+                    if (rawReceivedAt is not null && Regex.IsMatch(rawReceivedAt, @"(?:[zZ]|[+-]\d{2}:\d{2})\z")
+                        && DateTimeOffset.TryParse(rawReceivedAt, System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.None, out var parsedReceivedAt))
+                        receivedAt = parsedReceivedAt.ToUniversalTime().ToString("O");
+                }
+                catch (Exception ex) when (ex is System.Text.Json.JsonException or RuntimeFailure) { }
+                receivedAt ??= new DateTimeOffset(File.GetCreationTimeUtc(requestPath), TimeSpan.Zero).ToString("O");
+            }
+            if (receivedAt is not null) json["received_at_utc"] = receivedAt;
+        }
         if (retryCount > 0)
             json["retry_count"] = retryCount;
         if (watchRetriesExhausted)
@@ -817,12 +900,167 @@ static class DotExchange
 
     public static async Task SelfTestAsync()
     {
+        await TestConfiguredAgentFallbackAndFailureReportingAsync();
         await TestTurnProtocolValidationAndRecoveryAsync();
         await TestTaskScheduledAndChatRoundTripAsync();
         await TestDigestScheduledChatAndDeliveryAsync();
         await TestBotCapAndErrorIsolationAsync();
         await TestRecoveryAndInFlightPreservationAsync();
     }
+
+    private static async Task TestConfiguredAgentFallbackAndFailureReportingAsync()
+    {
+        await using var fx = await TestFixture.CreateAsync("agent-profile");
+        const string bot = "profile-advisor";
+        var profile = BotCatalog.Load(fx.CatalogPath).GetBot(bot).AgentPlan!;
+        Expect(AgentAdapter.BuildConfiguredAgentArguments(profile.Primary, "C:\\agent-work")
+                .SequenceEqual(["exec", "-C", "C:\\agent-work", "--json", "--ephemeral", "--model", "codex-test", "--effort", "high"]),
+            "Codex CLI model/effort arguments were not built exactly");
+        Expect(AgentAdapter.BuildConfiguredAgentArguments(profile.Secondary!, "C:\\agent-work")
+                .SequenceEqual(["--output-format", "json", "--model", "copilot-test", "--reasoning-effort", "medium"]),
+            "Copilot CLI model/effort arguments were not built exactly");
+
+        var fallbackKey = fx.ReqKey(bot, "fallback-turn");
+        var receivedAt = "2026-12-12T08:09:10.0000000+00:00";
+        var untouchedKey = fx.ReqKey(bot, "not-selected");
+        fx.WriteRequest(bot, "chat", "not-selected", "unrelated request");
+        fx.WriteRequest(bot, "routine", "fallback-turn", "fallback test", receivedAtUtc: receivedAt);
+        var scoped = new Dictionary<string, string>(fx.Flags) { ["request-key"] = fallbackKey };
+        var launches = 0;
+        await RunAsync(scoped, async round =>
+        {
+            launches++;
+            var state = Outreach.InspectEvent(fx.DataRoot, fx.Remote, "main", bot, "fallback-turn");
+            if (launches == 1)
+            {
+                Expect(state.Backend == "codex", "primary Codex provider was not selected");
+                return new AgentRun(1, CodexQuotaStdout, CodexProgressStderr, false);
+            }
+            Expect(state.Backend == "github-copilot" && state.FallbackReason == "usage_limit_exceeded_before_work",
+                "eligible usage-limit rejection did not select Copilot");
+            return await fx.CommitOperationsAsync(round, "fallback path", new JsonArray(
+                new JsonObject { ["capability_id"] = "notion-fetch", ["arguments"] = new JsonObject { ["target"] = "profile fallback" } }));
+        });
+        Expect(launches == 2 && fx.ReadResponse(fallbackKey)["state"]?.GetValue<string>() == "execute",
+            "eligible quota rejection did not fall back exactly once");
+        Expect(!File.Exists(Path.Combine(fx.ExchangeDir, untouchedKey, "response.json")),
+            "single-request invocation processed another directory");
+        File.Delete(Path.Combine(fx.ExchangeDir, untouchedKey, "request.json"));
+
+        var execute = fx.ReadResponse(fallbackKey);
+        fx.WriteStarted(fallbackKey, execute["started_file"]!.GetValue<string>(), execute["operation_id"]!.GetValue<string>(), "notion-fetch");
+        fx.WriteResult(fallbackKey, execute["result_file"]!.GetValue<string>(), new JsonObject
+        {
+            ["operation_id"] = execute["operation_id"]!.DeepClone(),
+            ["status"] = "succeeded",
+            ["body"] = "verified"
+        });
+        await fx.ScanAsync(async round =>
+        {
+            launches++;
+            Expect(Outreach.InspectEvent(fx.DataRoot, fx.Remote, "main", bot, "fallback-turn").Backend == "github-copilot",
+                "continuation switched away from the selected fallback provider");
+            return await fx.CommitCompleteAsync(round, "quiet", "continued on selected provider");
+        });
+        var completed = fx.ReadResponse(fallbackKey);
+        Expect(launches == 3 && completed["state"]?.GetValue<string>() == "finished"
+            && completed["primary_provider"]?.GetValue<string>() == "codex"
+            && completed["primary_model"]?.GetValue<string>() == "codex-test"
+            && completed["primary_reasoning_effort"]?.GetValue<string>() == "high"
+            && completed["selected_provider"]?.GetValue<string>() == "github-copilot"
+            && completed["selected_model"]?.GetValue<string>() == "copilot-test"
+            && completed["reasoning_effort"]?.GetValue<string>() == "medium"
+            && completed["fallback_reason"]?.GetValue<string>() == "usage_limit_exceeded_before_work"
+            && completed["received_at_utc"]?.GetValue<string>() == receivedAt
+            && completed["runtime_turn_committed"]?.GetValue<bool>() == true,
+            "finished response omitted provider, fallback, timestamp, or commit metadata: " + completed.ToJsonString());
+
+        foreach (var (eventKey, output) in new[]
+        {
+            ("no-fallback-generic", "{\"type\":\"turn.failed\",\"error\":{\"message\":\"temporary service error\"}}"),
+            ("no-fallback-after-start", "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}\n" + CodexQuotaStdout)
+        })
+        {
+            var key = fx.ReqKey(bot, eventKey);
+            fx.WriteRequest(bot, "routine", eventKey, "no fallback", receivedAtUtc: receivedAt);
+            var count = 0;
+            await fx.ScanAsync(_ =>
+            {
+                count++;
+                return Task.FromResult(new AgentRun(1, output, "", false));
+            });
+            var failed = fx.ReadResponse(key);
+            Expect(count == 1 && failed["state"]?.GetValue<string>() == "error"
+                && failed["error_code"]?.GetValue<string>() == "agent_failed"
+                && failed["selected_provider"]?.GetValue<string>() == "codex"
+                && failed["runtime_turn_committed"]?.GetValue<bool>() == false
+                && failed["received_at_utc"]?.GetValue<string>() == receivedAt,
+                "generic or post-start failure incorrectly fell back or omitted report metadata: " + failed.ToJsonString());
+        }
+
+        var looseTimeKey = fx.ReqKey(bot, "loose-received-at");
+        fx.WriteRequest(bot, "routine", "loose-received-at", "offsetless timestamp", receivedAtUtc: "2026-12-12T08:09:10");
+        await fx.ScanAsync(round => fx.CommitCompleteAsync(round, "quiet", "processed despite report-only timestamp"));
+        var looseTime = fx.ReadResponse(looseTimeKey);
+        Expect(looseTime["state"]?.GetValue<string>() == "finished"
+            && looseTime["received_at_utc"]?.GetValue<string>() is { Length: > 0 } fallbackTime && fallbackTime != "2026-12-12T08:09:10",
+            "unusable report-only received_at_utc blocked the request: " + looseTime.ToJsonString());
+
+        var committedKey = fx.ReqKey(bot, "committed-before-quota");
+        fx.WriteRequest(bot, "routine", "committed-before-quota", "committed turn", receivedAtUtc: receivedAt);
+        var committedLaunches = 0;
+        await fx.ScanAsync(async round =>
+        {
+            committedLaunches++;
+            await fx.CommitCompleteAsync(round, "quiet", "turn committed before wrapper error");
+            return new AgentRun(1, CodexQuotaStdout, "", false);
+        });
+        Expect(committedLaunches == 1 && fx.ReadResponse(committedKey)["state"]?.GetValue<string>() == "finished",
+            "committed turn was relaunched on secondary provider");
+
+        var secondaryKey = fx.ReqKey(bot, "secondary-quota");
+        fx.WriteRequest(bot, "routine", "secondary-quota", "secondary quota", receivedAtUtc: receivedAt);
+        var secondaryLaunches = 0;
+        await fx.ScanAsync(_ =>
+        {
+            secondaryLaunches++;
+            var provider = Outreach.InspectEvent(fx.DataRoot, fx.Remote, "main", bot, "secondary-quota").Backend;
+            return Task.FromResult(new AgentRun(1, provider == "codex" ? CodexQuotaStdout : CopilotQuotaStdout, "", false));
+        });
+        var secondaryFailed = fx.ReadResponse(secondaryKey);
+        Expect(secondaryLaunches == 2 && secondaryFailed["error_code"]?.GetValue<string>() == "quota_exhausted"
+            && secondaryFailed["selected_provider"]?.GetValue<string>() == "github-copilot"
+            && secondaryFailed["primary_provider"]?.GetValue<string>() == "codex",
+            "secondary provider quota rejection caused repeat fallback or lost provider metadata");
+
+        Expect(!AgentAdapter.IsQuotaRejectedBeforeWork("codex", new AgentRun(1, "", "You've hit your usage limit.", false)),
+            "quota wording in stderr was accepted as a fallback signal");
+        Expect(!AgentAdapter.IsQuotaRejectedBeforeWork("codex", new AgentRun(0, CodexQuotaStdout, "", false)),
+            "successful exit was treated as quota rejection");
+        Expect(!AgentAdapter.IsQuotaRejectedBeforeWork("github-copilot", new AgentRun(1,
+            "{\"type\":\"session.error\",\"data\":{\"errorType\":\"rate_limit\",\"message\":\"slow down\"}}", "", false)),
+            "Copilot rate_limit was treated as quota rejection");
+        Expect(!AgentAdapter.IsQuotaRejectedBeforeWork("github-copilot", new AgentRun(1,
+            "{\"type\":\"tool.execution_start\",\"data\":{}}\n" + CopilotQuotaStdout, "", false)),
+            "Copilot quota after tool start was treated as pre-work rejection");
+        Expect(!AgentAdapter.IsQuotaRejectedBeforeWork("codex", new AgentRun(1,
+            "{\"type\":\"turn.failed\",\"error\":{\"code\":\"rate_limit_exceeded\"}}", "", false)),
+            "generic rate limit code was treated as quota rejection");
+        Expect(!AgentAdapter.IsQuotaRejectedBeforeWork("codex", new AgentRun(1,
+            "{\"type\":\"thread.started\",\"message\":\"usage_limit_exceeded\",\"code\":\"usage_limit_exceeded\"}", "", false)),
+            "non-error event was treated as an explicit quota rejection");
+        Expect(!AgentAdapter.IsQuotaRejectedBeforeWork("codex", new AgentRun(1, CodexQuotaStdout, "", true)),
+            "timed-out invocation was treated as quota rejection");
+    }
+
+    // Shapes follow codex-rs/exec ThreadEvent JSONL and Copilot SDK session.error ErrorData.
+    private const string CodexQuotaStdout =
+        "{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"turn.started\"}\n"
+        + "{\"type\":\"error\",\"message\":\"You\u2019ve hit your usage limit. Try again later.\"}\n"
+        + "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You\u2019ve hit your usage limit. Try again later.\"}}";
+    private const string CodexProgressStderr = "Reading prompt from stdin...";
+    private const string CopilotQuotaStdout =
+        "{\"type\":\"session.error\",\"data\":{\"errorType\":\"quota\",\"message\":\"Quota exceeded\",\"statusCode\":402}}";
 
     private static async Task TestTurnProtocolValidationAndRecoveryAsync()
     {
@@ -1575,6 +1813,17 @@ static class DotExchange
                   "capabilities": ["notion-question", "notion-fetch", "native-reply"]
                 },
                 {
+                  "bot_id": "profile-advisor",
+                  "outreach": false,
+                  "allow_dot_exchange": true,
+                  "agent_profile": {
+                    "primary": { "provider": "codex", "model": "codex-test", "reasoning_effort": "high" },
+                    "secondary": { "provider": "github-copilot", "model": "copilot-test", "reasoning_effort": "medium" }
+                  },
+                  "resources": ["task-progress"],
+                  "capabilities": ["notion-fetch"]
+                },
+                {
                   "bot_id": "digest-advisor",
                   "outreach": true,
                   "allow_dot_exchange": true,
@@ -1660,10 +1909,10 @@ static class DotExchange
             return new AgentRun(0, "", "", false);
         }
 
-        public void WriteRequest(string bot, string trigger, string eventKey, string text, string? replyTo = null) =>
-            WriteRequestTo(ReqKey(bot, eventKey), bot, trigger, eventKey, text, replyTo);
+        public void WriteRequest(string bot, string trigger, string eventKey, string text, string? replyTo = null, string? receivedAtUtc = null) =>
+            WriteRequestTo(ReqKey(bot, eventKey), bot, trigger, eventKey, text, replyTo, receivedAtUtc);
 
-        public void WriteRequestTo(string dirName, string bot, string trigger, string eventKey, string text, string? replyTo = null)
+        public void WriteRequestTo(string dirName, string bot, string trigger, string eventKey, string text, string? replyTo = null, string? receivedAtUtc = null)
         {
             var req = new JsonObject
             {
@@ -1673,6 +1922,7 @@ static class DotExchange
                 ["text"] = text
             };
             if (replyTo is not null) req["reply_to"] = replyTo;
+            req["received_at_utc"] = receivedAtUtc ?? DateTimeOffset.UtcNow.ToString("O");
             WriteTextAtomic(Path.Combine(ExchangeDir, dirName, "request.json"), req.ToJsonString());
         }
 

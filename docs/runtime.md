@@ -1,6 +1,6 @@
 # 共通 Runtime 仕様
 
-`scripts/Run-BotRuntime.cs`（`harness/scripts/Run-BotRuntime.cs`）は、起動元 Bot の種類や業務内容から独立して、受付保全・外部カタログによる権限制御・判断起動・記憶差分検査・Git 公開・障害回復を担当します。契約版は `issue23-runtime-1` です。
+`scripts/Run-BotRuntime.cs`（`harness/scripts/Run-BotRuntime.cs`）は、起動元 Bot の種類や業務内容から独立して、受付保全・外部カタログによる権限制御・判断起動・記憶差分検査・Git 公開・障害回復を担当します。契約版は `issue23-runtime-2` です。
 
 ## 外部カタログ (`bots/catalog.json`)
 
@@ -47,8 +47,21 @@
 - `resources[].path`、`reference_files[]`、`reference_directories[].path`: リポジトリルート基準の安全な相対 POSIX パスのみ許可（`..`・絶対パス・`\`・`:` は拒否）。
 - `resources[].merge_chat_updates`（任意、既定 `false`）: `true` の資源は、`Outreach` 全ステップ・全 `outcome`（`updated`・`operation`・`notify` 等）において、`WorkspaceMemoryDiff` による非重複行ハンク単位の並行マージ対象になります。
 - `bots[].allow_dot_exchange`（任意、既定 `false`）: `true` の Bot だけを `dot-exchange` 入口が受理します。
+- `bots[].agent_profile`（任意）: `allow_dot_exchange: true` の Bot だけに指定できる判断CLI設定です。`primary` は必須、`secondary` は任意で、provider は `codex` / `github-copilot` のみ（両者の重複不可）。`model` と `reasoning_effort` は省略可能で、省略時はCLI既定を使います。二次providerへの切替は下記の明示的な未着手利用上限拒否に限ります。
 - `bots[].capability_descriptions`（任意）: 指定した能力の `PromptDescription` を Bot 固有文言へ上書きできます（キーは `bots[].capabilities` の部分集合に限定）。
 - `bots[].peer_bots`（任意）: `outreach == true` の通知・受領確認時に、共有する配信履歴（`bots/<peer>/history.md`、`outreach-attempts.jsonl`）の前提ハッシュ照合対象に加えます。
+
+Dot Bot で使う場合、対象Botの一例は次のとおりです（model / reasoning_effort は未指定なら各CLIの既定値）。
+
+```json
+{
+  "allow_dot_exchange": true,
+  "agent_profile": {
+    "primary": { "provider": "codex" },
+    "secondary": { "provider": "github-copilot" }
+  }
+}
+```
 
 ## バックエンド作業領域と継続セッション
 
@@ -58,7 +71,17 @@
 - **`openclaw-models.json` の形式**: 従来の `{"<bot-id>":"<model-id>"}` に加え、`{"default_agent":"<agent-id>","bots":{"<bot-id>":{"agent":"<agent-id>","model":"<model-id>"}}}` を解釈します。`--openclaw-agent` ＞ `BOT_OPENCLAW_AGENT` ＞ `openclaw-models.json` の `agent` ＞ `default_agent` ＞ `daily-chat` の順で解決します。
 - **正本・編集境界・作業領域の分離**: この Git worktree（`DATA/events/<eventId>/agent/workspace`）が Bot の正式な役割（`role.md`）と永続的な業務記憶の正本です（OpenClaw 既定の個人ワークスペース `SOUL.md` / `MEMORY.md` 等を Bot の業務記憶・役割として代用しません）。一方、調査・情報収集・補助参照のための外部ツール、Skill、ローカル CLI、worktree 外の資料参照や作業用スクリプトの利用は制限せず、OpenClaw / 実行環境の権限に委ねます。Runtime が Git へ公開する変更は `workspace` 内のカタログで当該 Bot に書き込み権限（`writers`）が付与された資源への編集だけであり、`role.md`・他資源の変更や `workspace/` 内の一時ファイル・未追跡/無視ファイル残置は `request-operations` / `complete` 実行時に `git diff --name-status --no-renames -z <turn_revision>` と `git status --porcelain -z -uall --ignored` 検査で `memory_forbidden` を返してターン確定を拒否します（エージェントが `workspace` 内でローカル `git commit` した場合も `turn_revision` 基準で公開変更・禁止変更を検出します。正味変更・禁止変更ともになければ空コミット等で完了を妨げません）。Runtime CLI 用の入力や作業用一時ファイルは `DATA/events/<eventId>/scratch` に置きます。
 
-Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の設定に従います。実行前にその環境でタスクに必要な権限と非対話実行が成立することを確認してください。Runtime は権限の上書きをしません。
+Grok CLI / OpenClaw / 構成済みCodex・Copilot CLI のツール・権限・計画機能などは実行環境の設定に従います。実行前にその環境でタスクに必要な権限と非対話実行が成立することを確認してください。Runtime は権限の上書きをしません。
+
+### Dot の Gateway 非依存CLI選択（Issue #63）
+
+`agent_profile` を持つ Bot の Dot 交換では、Runtime が Gateway を経由せず、イベント worktree を作業ディレクトリとしてCodex CLIまたはGitHub Copilot CLIを起動します。判断プロンプトは標準入力で渡し、指定されたモデルと推論強度のみをCLI引数へ反映します。実行ファイルはホストの既存 `PATH` とCLI認証・権限設定を使い、新しい認証や権限付与は作りません。イベント状態にprimaryと現在選択済みprovider/model/effortを保存し、継続ターンも選択済みproviderを固定します。
+
+primaryからsecondaryへ切り替えられるのは、CLIの標準出力JSONLが利用上限拒否を示し、非0終了し、タイムアウトせず、Runtime状態が初回未確定ターン・外部効果なし・操作未開始の場合だけです。利用上限拒否は、Codex（`codex exec --json`）では `turn.failed` の `error.message` または `error` イベントの `message` が型付き利用上限エラーの表示文「You’ve hit your usage limit」で始まること、Copilot（`--output-format json`）では `session.error` の `data.errorType` が `quota` であることです。Codexの `item.*`、Copilotの `tool.*` / `assistant.message*` が出ていれば作業開始済みとして切替しません。標準エラーは進捗表示に使われるため判定に使いません。一般的なHTTP 429、Copilotの `rate_limit` などほかの分類、非0終了だけ、認証/設定/通信エラー、タイムアウト、作業開始後の拒否も切替根拠になりません。CLIがこの出力形式を変えた場合は切り替えず停止します。secondaryでの失敗はさらに切替せず停止します。生ログはイベント内に診断用として保持し、Dot応答へ含めません。
+
+Dotの完了・障害応答には受付UTC時刻、primaryと選択済みprovider/model/推論強度、切替理由、Runtimeターン確定状態、引数を含めない外部効果の状態、送達状態を含めます。Dot側は終端障害を同一受付につき一度本人へ報告し、再受付や通知の再送を行いません。
+
+常駐監視を使わない接続PCでは `dot-exchange --mode once --request-key <sha256(bot|event)>` で当該受付だけを処理します。`Render-DotApply.ps1` の利用側パラメータに任意の `direct_runtime`（`executable`、`catalog`、`data_root`、`remote`）を指定すると、要求または操作結果を置いた直後にこのコマンドを実行する指示が通常・定期の両方に生成されます。省略時は従来の監視方式です。
 
 ## 実行入口と状態遷移
 

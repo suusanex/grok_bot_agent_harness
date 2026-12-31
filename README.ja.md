@@ -39,7 +39,7 @@ flowchart TB
 - **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 5 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
 - **2 つの起動経路**:
   - **Outreach 経路 (`start` / `result` / `publish`)**: Grok CLI または OpenClaw Gateway を使った共通フロー。
-  - **Dot ファイル交換経路 (`dot-exchange` + `Render-DotApply.ps1`)**: Business 版 Dot から接続 PC の独立ホストへ `request.json` / `result-<opId>.json` 経由で連携する常駐ホストと、設定プロンプト生成テンプレート。
+  - **Dot ファイル交換経路 (`dot-exchange` + `Render-DotApply.ps1`)**: Business 版 Dot から接続 PC の独立ホストへ `request.json` / `result-<opId>.json` 経由で連携。カタログで Codex CLI / GitHub Copilot CLI を選択でき、明示的な未着手利用上限拒否に限る一度だけのfallbackと、障害報告用メタデータを共通Runtimeが扱います。
 
 ## クイックスタート（公開リポジトリ単体での確認）
 

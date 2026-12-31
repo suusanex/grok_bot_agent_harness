@@ -130,7 +130,18 @@ static class Outreach
         string? InputText,
         string? GatewaySessionKey,
         string? DeliveryStatus,
-        string? DeliveryReference);
+        string? DeliveryReference,
+        string? Backend,
+        string? PrimaryBackend,
+        string? PrimaryModel,
+        string? PrimaryReasoningEffort,
+        string? Model,
+        string? ReasoningEffort,
+        string? FallbackReason,
+        string? AgentFailureCode,
+        string? RequestReceivedAtUtc,
+        bool RuntimeTurnCommitted,
+        JsonArray ExternalEffects);
 
     private static T WithStateLock<T>(string dir, Func<JsonObject, T> action)
     {
@@ -165,7 +176,8 @@ static class Outreach
         {
             var statePath = Path.Combine(dir, "state.json");
             if (!File.Exists(statePath))
-                return new EventSnapshot(id, "new", 0, null, null, null, null, null, null, null, null, null);
+                return new EventSnapshot(id, "new", 0, null, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, false, []);
             var step = state["step"]?.GetValue<int>() ?? 0;
             var phase = state["phase"]?.GetValue<string>() ?? "new";
             var operationId = state["operation_id"]?.GetValue<string>();
@@ -202,7 +214,26 @@ static class Outreach
                     deliveryReference = JsonHelp.OptionalString(receipt, "delivery_reference");
                 }
             }
-            return new EventSnapshot(id, phase, step, operationId, operation, outcome, trigger, replyTo, inputText, sessionKey, deliveryStatus, deliveryReference);
+            var effects = new JsonArray();
+            if (state["effects"] is JsonArray recordedEffects)
+            {
+                foreach (var effect in recordedEffects.OfType<JsonObject>())
+                {
+                    effects.Add((JsonNode)new JsonObject
+                    {
+                        ["operation_id"] = JsonHelp.OptionalString(effect, "operation_id"),
+                        ["kind"] = JsonHelp.OptionalString(effect, "kind"),
+                        ["status"] = JsonHelp.OptionalString(effect, "status")
+                    });
+                }
+            }
+            return new EventSnapshot(id, phase, step, operationId, operation, outcome, trigger, replyTo, inputText, sessionKey,
+                deliveryStatus, deliveryReference, JsonHelp.OptionalString(state, "backend"),
+                JsonHelp.OptionalString(state, "primary_backend"), JsonHelp.OptionalString(state, "primary_model"),
+                JsonHelp.OptionalString(state, "primary_reasoning_effort"), JsonHelp.OptionalString(state, "model"),
+                JsonHelp.OptionalString(state, "reasoning_effort"), JsonHelp.OptionalString(state, "fallback_reason"),
+                JsonHelp.OptionalString(state, "agent_failure_code"), JsonHelp.OptionalString(state, "request_received_at_utc"),
+                state["runtime_turn_committed"]?.GetValue<bool>() == true, effects);
         });
     }
 
@@ -513,6 +544,7 @@ static class Outreach
             if (confirmation != null) submission["confirmation"] = confirmation.DeepClone();
             state["turn_submission"] = submission;
             state["turn_committed"] = true;
+            state["runtime_turn_committed"] = true;
             state["turn_committed_at_utc"] = DateTimeOffset.UtcNow.ToString("O");
             SaveState(dir, state, "turn_committed");
             return new JsonObject
@@ -588,6 +620,7 @@ static class Outreach
             if (confirmation != null) submission["confirmation"] = confirmation.DeepClone();
             state["turn_submission"] = submission;
             state["turn_committed"] = true;
+            state["runtime_turn_committed"] = true;
             state["turn_committed_at_utc"] = DateTimeOffset.UtcNow.ToString("O");
             SaveState(dir, state, "turn_committed");
             return new JsonObject
@@ -662,6 +695,51 @@ static class Outreach
 
         string Phase() => state["phase"]?.GetValue<string>() ?? "new";
         void Save(string phase) => SaveStateUnderLock(dir, state, phase);
+        static AgentProfile? ActiveProfile(JsonObject current)
+        {
+            var provider = JsonHelp.OptionalString(current, "backend");
+            return provider is "codex" or "github-copilot"
+                ? new AgentProfile(provider, JsonHelp.OptionalString(current, "model"), JsonHelp.OptionalString(current, "reasoning_effort"))
+                : null;
+        }
+        static AgentProfile? FallbackProfile(JsonObject current)
+        {
+            var provider = JsonHelp.OptionalString(current, "fallback_backend");
+            return provider is "codex" or "github-copilot"
+                ? new AgentProfile(provider, JsonHelp.OptionalString(current, "fallback_model"), JsonHelp.OptionalString(current, "fallback_reasoning_effort"))
+                : null;
+        }
+        void SaveAgentLog(string provider, int turn, AgentRun run)
+        {
+            File.WriteAllText(Path.Combine(dir, $"agent-{turn}-{provider}.log"), run.Stdout + "\n" + run.Stderr);
+            File.WriteAllText(Path.Combine(dir, $"agent-{turn}.log"), run.Stdout + "\n" + run.Stderr);
+        }
+        AgentProfile? SelectFallback(int turn, string provider) => WithStateLock(dir, latest =>
+        {
+            state = latest;
+            var eligible = turn == 1
+                && latest["phase"]?.GetValue<string>() == "judging"
+                && latest["turn_committed"]?.GetValue<bool>() != true
+                && latest["backend"]?.GetValue<string>() == provider
+                && latest["primary_backend"]?.GetValue<string>() == provider
+                && (latest["turn"]?.GetValue<int>() ?? 1) == 1
+                && (latest["step"]?.GetValue<int>() ?? 0) == 0
+                && latest["operation"] is null
+                && ((latest["effects"] as JsonArray)?.Count ?? 0) == 0;
+            var fallback = eligible ? FallbackProfile(latest) : null;
+            if (fallback is null) return null;
+            latest["backend"] = fallback.Provider;
+            latest["model"] = fallback.Model;
+            latest["reasoning_effort"] = fallback.ReasoningEffort;
+            latest["fallback_reason"] = "usage_limit_exceeded_before_work";
+            SaveState(dir, latest);
+            return fallback;
+        });
+        string AgentFailureCode(string? provider, AgentRun run) => run.TimedOut
+            ? "agent_timeout"
+            : provider is not null && AgentAdapter.IsQuotaRejectedBeforeWork(provider, run)
+                ? "quota_exhausted"
+                : "agent_failed";
         JsonObject Status() => new()
         {
             ["status"] = Phase(),
@@ -850,6 +928,7 @@ static class Outreach
                 turn++;
                 state["turn"] = turn;
             }
+            state["runtime_turn_committed"] = false;
             Save("preparing");
 
             var round = Path.Combine(agentRoot, $"round-{turn}");
@@ -975,14 +1054,27 @@ static class Outreach
 
             var openclawAgent = JsonHelp.OptionalString(state, "openclaw_agent") ?? "daily-chat";
             var grokSessionId = JsonHelp.OptionalString(state, "grok_session_id");
+            var selectedProfile = ActiveProfile(state);
             var agent = launch != null
                 ? await launch(round)
-                : gateway
-                    ? await AgentAdapter.LaunchOpenClawAsync(work, promptPath, sessionKey, openclawAgent,
-                        state["openclaw_model"]?.GetValue<string>(), state["timeout_seconds"]?.GetValue<int>())
-                    : await AgentAdapter.LaunchGrokAsync(work, promptPath, grokSessionId, state["max_turns"]?.GetValue<int>());
+                : selectedProfile is not null
+                    ? await AgentAdapter.LaunchConfiguredAgentAsync(selectedProfile, work, promptPath)
+                    : gateway
+                        ? await AgentAdapter.LaunchOpenClawAsync(work, promptPath, sessionKey, openclawAgent,
+                            state["openclaw_model"]?.GetValue<string>(), state["timeout_seconds"]?.GetValue<int>())
+                        : await AgentAdapter.LaunchGrokAsync(work, promptPath, grokSessionId, state["max_turns"]?.GetValue<int>());
 
-            File.WriteAllText(Path.Combine(dir, $"agent-{turn}.log"), agent.Stdout + "\n" + agent.Stderr);
+            SaveAgentLog(selectedProfile?.Provider ?? JsonHelp.OptionalString(state, "backend") ?? "agent", turn, agent);
+            if (selectedProfile is not null
+                && AgentAdapter.IsQuotaRejectedBeforeWork(selectedProfile.Provider, agent)
+                && SelectFallback(turn, selectedProfile.Provider) is AgentProfile fallback)
+            {
+                selectedProfile = fallback;
+                agent = launch != null
+                    ? await launch(round)
+                    : await AgentAdapter.LaunchConfiguredAgentAsync(fallback, work, promptPath);
+                SaveAgentLog(fallback.Provider, turn, agent);
+            }
 
             var committed = WithStateLock(dir, latest =>
             {
@@ -996,6 +1088,7 @@ static class Outreach
                     {
                         state["exit_code"] = agent.ExitCode;
                         state["timed_out"] = agent.TimedOut;
+                        state["agent_failure_code"] = AgentFailureCode(selectedProfile?.Provider, agent);
                         SaveState(dir, state, "agent_failed");
                     }
                     else
@@ -1014,7 +1107,7 @@ static class Outreach
             {
                 var failedPhase = Phase();
                 throw failedPhase == "agent_failed"
-                    ? new RuntimeFailure("agent_failed", "See " + dir)
+                    ? new RuntimeFailure(JsonHelp.OptionalString(state, "agent_failure_code") ?? "agent_failed", "Selected agent failed; diagnostics are retained in " + dir)
                     : new RuntimeFailure("decision", "Agent finished without committing turn via request-operations or complete; see " + dir);
             }
 
@@ -1030,8 +1123,18 @@ static class Outreach
             var input = File.ReadAllText(NeedFlag(flags, "text-file"));
             if (Phase() != "new")
             {
-                if (flags.TryGetValue("backend", out var requested) && requested != (state["backend"]?.ToString() ?? "grok"))
+                if (flags.TryGetValue("backend", out var requested)
+                    && requested != (JsonHelp.OptionalString(state, "primary_backend") ?? state["backend"]?.ToString() ?? "grok"))
                     throw new RuntimeFailure("event_conflict", "Event already uses a different backend");
+                foreach (var (flag, property) in new[]
+                {
+                    ("model", "primary_model"), ("reasoning-effort", "primary_reasoning_effort"),
+                    ("fallback-backend", "fallback_backend"), ("fallback-model", "fallback_model"),
+                    ("fallback-reasoning-effort", "fallback_reasoning_effort")
+                })
+                    if (flags.TryGetValue(flag, out var value)
+                        && value != (JsonHelp.OptionalString(state, property) ?? ""))
+                        throw new RuntimeFailure("event_conflict", "Event already uses a different agent profile");
                 if (state["trigger"]?.ToString() != trigger || state["reply_to"]?.ToString() != flags.GetValueOrDefault("reply-to")
                     || File.ReadAllText(Path.Combine(dir, "input.txt")) != input)
                     throw new RuntimeFailure("event_conflict", "Event already contains a different input");
@@ -1052,12 +1155,28 @@ static class Outreach
             }
 
             var backend = flags.GetValueOrDefault("backend", "grok");
-            if (backend is not ("grok" or "openclaw"))
-                throw new RuntimeFailure("usage", "Expected --backend grok or openclaw");
+            if (backend is not ("grok" or "openclaw" or "codex" or "github-copilot"))
+                throw new RuntimeFailure("usage", "Expected --backend grok, openclaw, codex, or github-copilot");
+            var directCli = backend is "codex" or "github-copilot";
             if (backend == "openclaw" && flags.ContainsKey("max-turns"))
                 throw new RuntimeFailure("usage", "--max-turns applies to the Grok CLI");
+            if (directCli && flags.ContainsKey("max-turns"))
+                throw new RuntimeFailure("usage", "--max-turns does not apply to configured CLI agents");
 
             var (configuredAgent, configuredModel) = backend == "openclaw" ? ReadOpenClawConfig(root, bot.BotId) : (null, null);
+            if (directCli)
+            {
+                var plan = bot.AgentPlan ?? throw new RuntimeFailure("agent_config", "This Bot has no configured direct CLI agent profile.");
+                var expectedPrimary = plan.Primary;
+                var expectedSecondary = plan.Secondary;
+                if (expectedPrimary.Provider != backend
+                    || flags.GetValueOrDefault("model", "") != (expectedPrimary.Model ?? "")
+                    || flags.GetValueOrDefault("reasoning-effort", "") != (expectedPrimary.ReasoningEffort ?? "")
+                    || flags.GetValueOrDefault("fallback-backend", "") != (expectedSecondary?.Provider ?? "")
+                    || flags.GetValueOrDefault("fallback-model", "") != (expectedSecondary?.Model ?? "")
+                    || flags.GetValueOrDefault("fallback-reasoning-effort", "") != (expectedSecondary?.ReasoningEffort ?? ""))
+                    throw new RuntimeFailure("agent_config", "Requested CLI settings do not match the Bot catalog profile.");
+            }
             var openclawAgent = flags.GetValueOrDefault("openclaw-agent")
                 ?? Environment.GetEnvironmentVariable("BOT_OPENCLAW_AGENT")
                 ?? configuredAgent
@@ -1076,6 +1195,20 @@ static class Outreach
             }
 
             state["backend"] = backend;
+            state["primary_backend"] = backend;
+            state["model"] = flags.GetValueOrDefault("model", configuredModel ?? "");
+            state["reasoning_effort"] = flags.GetValueOrDefault("reasoning-effort", "");
+            state["primary_model"] = flags.GetValueOrDefault("model", "");
+            state["primary_reasoning_effort"] = flags.GetValueOrDefault("reasoning-effort", "");
+            state["fallback_backend"] = flags.GetValueOrDefault("fallback-backend", "");
+            state["fallback_model"] = flags.GetValueOrDefault("fallback-model", "");
+            state["fallback_reasoning_effort"] = flags.GetValueOrDefault("fallback-reasoning-effort", "");
+            var receivedAt = flags.GetValueOrDefault("request-received-at-utc", DateTimeOffset.UtcNow.ToString("O"));
+            if (!Regex.IsMatch(receivedAt, @"(?:[zZ]|[+-]\d{2}:\d{2})\z")
+                || !DateTimeOffset.TryParse(receivedAt, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var receivedAtUtc))
+                throw new RuntimeFailure("usage", "Invalid --request-received-at-utc timestamp");
+            state["request_received_at_utc"] = receivedAtUtc.ToUniversalTime().ToString("O");
             state["bot_id"] = bot.BotId;
             state["event_id"] = id;
             state["remote"] = remote;
@@ -1089,6 +1222,9 @@ static class Outreach
                     throw new RuntimeFailure("usage", "Expected positive --timeout-seconds for OpenClaw");
                 state["timeout_seconds"] = timeout;
             }
+            if (flags.Keys.Any(key => key is "model" or "reasoning-effort" or "fallback-backend" or "fallback-model" or "fallback-reasoning-effort")
+                && !directCli)
+                throw new RuntimeFailure("usage", "Agent profile options require --backend codex or github-copilot");
             state["trigger"] = trigger;
             if (flags.TryGetValue("max-turns", out var budget))
             {

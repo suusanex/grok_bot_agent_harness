@@ -5,7 +5,7 @@ namespace BotRuntime;
 // 利用側カタログで宣言したBot・記憶資源と、共通Runtimeの組み込み能力を組み合わせて許可境界を強制する。
 sealed class BotCatalog
 {
-    internal const string ContractVersion = "issue23-runtime-1";
+    internal const string ContractVersion = "issue23-runtime-2";
 
     private static readonly CapabilityDefinition[] BuiltInCapabilities =
     [
@@ -221,6 +221,8 @@ sealed class BotCatalog
                 }
             }
 
+            var agentPlan = ReadAgentPlan(item, botId, allowDotExchange);
+
             bots.Add(new BotDefinition(
                 botId,
                 outreach,
@@ -230,7 +232,8 @@ sealed class BotCatalog
                 descriptions,
                 peerBots,
                 refFiles,
-                refDirs.ToArray()));
+                refDirs.ToArray(),
+                agentPlan));
         }
 
         foreach (var resource in resources)
@@ -310,6 +313,41 @@ sealed class BotCatalog
         }
         return list.ToArray();
     }
+
+    private static AgentPlan? ReadAgentPlan(JsonObject bot, string botId, bool allowDotExchange)
+    {
+        if (!bot.TryGetPropertyValue("agent_profile", out var node) || node is null) return null;
+        if (!allowDotExchange)
+            throw new RuntimeFailure("catalog_invalid", $"Bot '{botId}' agent_profile requires allow_dot_exchange=true.");
+        if (node is not JsonObject plan)
+            throw new RuntimeFailure("catalog_invalid", $"Bot '{botId}' agent_profile must be an object.");
+
+        AgentProfile ReadProfile(JsonNode? profileNode, string name)
+        {
+            if (profileNode is not JsonObject profile)
+                throw new RuntimeFailure("catalog_invalid", $"Bot '{botId}' agent_profile.{name} must be an object.");
+            var provider = RequiredStr(profile, "provider");
+            if (provider is not ("codex" or "github-copilot"))
+                throw new RuntimeFailure("catalog_invalid", $"Unsupported agent provider '{provider}' for bot '{botId}'.");
+            return new AgentProfile(provider, OptionalNonEmptyString(profile, "model"), OptionalNonEmptyString(profile, "reasoning_effort"));
+        }
+
+        var primary = ReadProfile(plan["primary"], "primary");
+        var secondary = plan.TryGetPropertyValue("secondary", out var secondaryNode) && secondaryNode is not null
+            ? ReadProfile(secondaryNode, "secondary")
+            : null;
+        if (secondary?.Provider == primary.Provider)
+            throw new RuntimeFailure("catalog_invalid", $"Bot '{botId}' agent_profile providers must differ.");
+        return new AgentPlan(primary, secondary);
+    }
+
+    private static string? OptionalNonEmptyString(JsonObject obj, string name)
+    {
+        if (!obj.TryGetPropertyValue(name, out var node) || node is null) return null;
+        if (node is not JsonValue value || !value.TryGetValue<string>(out var text) || string.IsNullOrWhiteSpace(text))
+            throw new RuntimeFailure("catalog_invalid", $"Property '{name}' must be a non-empty string when specified.");
+        return text;
+    }
 }
 
 enum CapabilityEffect
@@ -330,7 +368,8 @@ sealed record BotDefinition(
     IReadOnlyDictionary<string, string> CapabilityDescriptions,
     string[] PeerBots,
     string[] ReferenceFiles,
-    ReferenceDirectory[] ReferenceDirectories)
+    ReferenceDirectory[] ReferenceDirectories,
+    AgentPlan? AgentPlan = null)
 {
     // 追記先を固定した操作は、本人チャットを識別できるOutreachのときだけ提示・受理する。
     public string[] AllowedCapabilities(string? trigger = null) =>
@@ -340,3 +379,7 @@ sealed record BotDefinition(
 sealed record ResourceDefinition(string ResourceId, string RelativePath, string[] Writers, bool MergeChatUpdates = false);
 
 sealed record CapabilityDefinition(string CapabilityId, CapabilityEffect Effect, string[] RequiredArguments, string PromptDescription);
+
+sealed record AgentPlan(AgentProfile Primary, AgentProfile? Secondary);
+
+sealed record AgentProfile(string Provider, string? Model = null, string? ReasoningEffort = null);

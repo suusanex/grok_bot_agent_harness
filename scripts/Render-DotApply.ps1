@@ -82,6 +82,18 @@ if ($applyNotesNode -is [System.Array]) {
 
 $hostName = Require-NonEmptyString -Object $params -Name 'host_name' -Context 'root'
 $exchangeRoot = Require-NonEmptyString -Object $params -Name 'exchange_root' -Context 'root'
+$directRun = ''
+if ($null -ne $params.PSObject.Properties['direct_runtime']) {
+    $runtime = $params.direct_runtime
+    $exe = Escape-PowerShellSingleQuoted (Require-NonEmptyString $runtime 'executable' 'direct_runtime')
+    $catalog = Escape-PowerShellSingleQuoted (Require-NonEmptyString $runtime 'catalog' 'direct_runtime')
+    $remote = Escape-PowerShellSingleQuoted (Require-NonEmptyString $runtime 'remote' 'direct_runtime')
+    $dataRoot = Escape-PowerShellSingleQuoted (Require-NonEmptyString $runtime 'data_root' 'direct_runtime')
+    $directRun = @"
+常駐監視の代わりに、request.json を作成した直後と、この実行で result ファイルを保存した直後に、接続PCで次を実行する（再接続時は同じファイルを確認して必要な回収だけを行う）。別受付を走査しない。起動失敗または busy は本人への障害報告対象とし、別IDを作らない。処理の結果は引き続き同じ response.json を読む。
+& '$exe' dot-exchange --mode once --request-key `$reqKey --data-root '$dataRoot' --exchange-dir `$exchangeRoot --catalog '$catalog' --remote '$remote' --bots `$bot
+"@
+}
 $botsNode = Require-Property -Object $params -Name 'bots' -Context 'root'
 $bots = @($botsNode)
 if ($bots.Count -eq 0) {
@@ -127,7 +139,7 @@ for ($i = 0; $i -lt $bots.Count; $i++) {
     $chatRequestCreate = if ($includeReplyTo) {
         @"
 if (!(Test-Path -LiteralPath `$reqPath -PathType Leaf)) {
-    `$reqBody = @{ bot = `$bot; trigger = 'chat'; event = `$eventId; text = `$rawUserText }
+    `$reqBody = @{ bot = `$bot; trigger = 'chat'; event = `$eventId; text = `$rawUserText; received_at_utc = [DateTimeOffset]::UtcNow.ToString('O') }
     if (`$replyToOperationId) { `$reqBody.reply_to = `$replyToOperationId }
     `$reqJson = `$reqBody | ConvertTo-Json -Compress
     `$reqTmp = `$reqPath + '.tmp'
@@ -138,7 +150,7 @@ if (!(Test-Path -LiteralPath `$reqPath -PathType Leaf)) {
     } else {
         @"
 if (!(Test-Path -LiteralPath `$reqPath -PathType Leaf)) {
-    `$reqJson = @{ bot = `$bot; trigger = 'chat'; event = `$eventId; text = `$rawUserText } | ConvertTo-Json -Compress
+    `$reqJson = @{ bot = `$bot; trigger = 'chat'; event = `$eventId; text = `$rawUserText; received_at_utc = [DateTimeOffset]::UtcNow.ToString('O') } | ConvertTo-Json -Compress
     `$reqTmp = `$reqPath + '.tmp'
     [IO.File]::WriteAllText(`$reqTmp, `$reqJson, `$utf8)
     [IO.File]::Move(`$reqTmp, `$reqPath, `$true)
@@ -158,6 +170,7 @@ if (!(Test-Path -LiteralPath `$reqPath -PathType Leaf)) {
         '{{CHAT_INTRO}}'            = $chatIntro
         '{{ROUTINE_INTRO}}'         = $routineIntro
         '{{CHAT_REQUEST_CREATE}}'   = $chatRequestCreate
+        '{{DIRECT_RUNTIME}}'       = $directRun
         '{{QUIET_LABEL}}'           = $quietLabel
         '{{EXECUTE_HEADER_NOTE}}'   = $executeHeaderNote
         '{{CAPABILITY_BULLETS}}'    = $capabilityBullets

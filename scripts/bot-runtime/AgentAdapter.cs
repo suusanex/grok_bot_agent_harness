@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace BotRuntime;
@@ -44,6 +45,133 @@ static class AgentAdapter
 
     public static Task<AgentRun> LaunchGrokAsync(string workDirectory) =>
         LaunchGrokAsync(workDirectory, null, null, null);
+
+    public static async Task<AgentRun> LaunchConfiguredAgentAsync(AgentProfile profile, string workspaceDirectory, string promptPath)
+    {
+        var start = DirectCliStart(profile.Provider, workspaceDirectory);
+        foreach (var arg in BuildConfiguredAgentArguments(profile, workspaceDirectory))
+            start.ArgumentList.Add(arg);
+
+        return await CaptureAsync(start, LaunchTimeout, await File.ReadAllTextAsync(promptPath, Utf8));
+    }
+
+    internal static string[] BuildConfiguredAgentArguments(AgentProfile profile, string workspaceDirectory)
+    {
+        var args = new List<string>();
+        if (profile.Provider == "codex")
+        {
+            args.AddRange(["exec", "-C", workspaceDirectory, "--json", "--ephemeral"]);
+            AddOption(args, "--model", profile.Model);
+            AddOption(args, "--effort", profile.ReasoningEffort);
+        }
+        else if (profile.Provider == "github-copilot")
+        {
+            args.AddRange(["--output-format", "json"]);
+            AddOption(args, "--model", profile.Model);
+            AddOption(args, "--reasoning-effort", profile.ReasoningEffort);
+        }
+        else
+        {
+            throw new RuntimeFailure("agent_config", "Unsupported configured agent provider: " + profile.Provider);
+        }
+        return args.ToArray();
+    }
+
+    public static bool IsQuotaRejectedBeforeWork(string provider, AgentRun run)
+    {
+        // stderr carries human-readable progress for both CLIs, so only the stdout JSONL event stream is judged.
+        if (run.ExitCode == 0 || run.TimedOut || provider is not ("codex" or "github-copilot")) return false;
+        var rejected = false;
+        foreach (var line in run.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            JsonNode? item;
+            try { item = JsonNode.Parse(line); }
+            catch (JsonException) { continue; }
+            if (item is not JsonObject json || json["type"] is not JsonValue kind || !kind.TryGetValue<string>(out var type))
+                continue;
+            if (provider == "codex")
+            {
+                if (type.StartsWith("item.", StringComparison.Ordinal)) return false;
+                var message = type switch
+                {
+                    "turn.failed" => (json["error"] as JsonObject)?["message"],
+                    "error" => json["message"],
+                    _ => null
+                };
+                if (message is JsonValue text && text.TryGetValue<string>(out var value) && IsCodexUsageLimitMessage(value))
+                    rejected = true;
+            }
+            else
+            {
+                if (type.StartsWith("tool.", StringComparison.Ordinal) || type.StartsWith("assistant.message", StringComparison.Ordinal))
+                    return false;
+                if (type == "session.error" && json["data"] is JsonObject data
+                    && data["errorType"] is JsonValue errorType && errorType.TryGetValue<string>(out var category) && category == "quota")
+                    rejected = true;
+            }
+        }
+        return rejected;
+    }
+
+    // Codex exec JSONL exposes only the Display text of its typed UsageLimitReached error.
+    private static bool IsCodexUsageLimitMessage(string message)
+    {
+        var text = message.TrimStart().Replace('\u2019', '\'');
+        return text.StartsWith("You've hit your usage limit", StringComparison.Ordinal);
+    }
+
+    private static void AddOption(List<string> args, string name, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return;
+        args.Add(name);
+        args.Add(value);
+    }
+
+    private static ProcessStartInfo DirectCliStart(string provider, string workspaceDirectory)
+    {
+        var command = provider == "codex" ? "codex" : "copilot";
+        string executable = command;
+        var prefixArgs = new List<string>();
+        if (OperatingSystem.IsWindows())
+        {
+            var pathEntries = (Environment.GetEnvironmentVariable("PATH") ?? "")
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .Select(entry => entry.Trim('"'));
+            if (provider == "codex")
+            {
+                var shim = pathEntries.Select(entry => Path.Combine(entry, "codex.ps1")).FirstOrDefault(File.Exists);
+                if (shim is not null)
+                {
+                    executable = "pwsh";
+                    prefixArgs.AddRange(["-NoProfile", "-NonInteractive", "-File", shim]);
+                }
+                else
+                {
+                    executable = pathEntries.Select(entry => Path.Combine(entry, "codex.exe")).FirstOrDefault(File.Exists)
+                        ?? throw new RuntimeFailure("agent_exit", "codex CLI is missing from PATH.");
+                }
+            }
+            else
+            {
+                executable = pathEntries.Select(entry => Path.Combine(entry, "copilot.exe")).FirstOrDefault(File.Exists)
+                    ?? throw new RuntimeFailure("agent_exit", "GitHub Copilot CLI is missing from PATH.");
+            }
+        }
+
+        var start = new ProcessStartInfo(executable)
+        {
+            WorkingDirectory = workspaceDirectory,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = Utf8,
+            StandardOutputEncoding = Utf8,
+            StandardErrorEncoding = Utf8
+        };
+        foreach (var arg in prefixArgs) start.ArgumentList.Add(arg);
+        return start;
+    }
 
     public static string BuildRuntimeCommand()
     {
@@ -373,7 +501,7 @@ static class AgentAdapter
         return new AgentRun(exitCode, capturedOut, capturedError, timedOut);
     }
 
-    private static async Task<AgentRun> CaptureAsync(ProcessStartInfo start, TimeSpan deadline)
+    private static async Task<AgentRun> CaptureAsync(ProcessStartInfo start, TimeSpan deadline, string? standardInput = null)
     {
         using var process = Process.Start(start) ?? throw new RuntimeFailure("agent_exit", "agent process did not start.");
         var stdout = new StringBuilder();
@@ -391,10 +519,34 @@ static class AgentAdapter
             catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
         }
         var output = Task.WhenAll(Capture(process.StandardOutput, stdout), Capture(process.StandardError, stderr));
+        string? inputError = null;
+        async Task WriteInputAsync()
+        {
+            try
+            {
+                await process.StandardInput.WriteAsync(standardInput!.AsMemory());
+                await process.StandardInput.FlushAsync();
+            }
+            catch (IOException ex)
+            {
+                inputError = "Prompt pipe closed before input was fully written: " + ex.Message;
+            }
+            finally
+            {
+                process.StandardInput.Close();
+            }
+        }
+        var input = standardInput is null ? Task.CompletedTask : WriteInputAsync();
         var timedOut = false;
         using var timeout = new CancellationTokenSource(deadline);
         try { await process.WaitForExitAsync(timeout.Token); }
         catch (OperationCanceledException)
+        {
+            timedOut = true;
+            try { process.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        }
+        try { await input.WaitAsync(TimeSpan.FromSeconds(5)); }
+        catch (TimeoutException)
         {
             timedOut = true;
             try { process.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
@@ -408,7 +560,10 @@ static class AgentAdapter
         string capturedOut, capturedError;
         lock (stdout) capturedOut = stdout.ToString();
         lock (stderr) capturedError = stderr.ToString();
-        return new AgentRun(process.HasExited ? process.ExitCode : -1, capturedOut, capturedError, timedOut);
+        if (inputError is not null) capturedError += Environment.NewLine + inputError;
+        var exitCode = process.HasExited ? process.ExitCode : -1;
+        if (inputError is not null && exitCode == 0) exitCode = -1;
+        return new AgentRun(exitCode, capturedOut, capturedError, timedOut);
     }
 
     private static void TryDelete(string path)
