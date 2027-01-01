@@ -12,7 +12,7 @@
 
 ### スキーマ
 
-利用可能な能力は、カタログのトップレベル `capabilities` 配列で宣言できます（省略時は後方互換のため組み込み 5 能力を既定として使います）。各要素は `capability_id`・`effect`（`read` / `write` / `reply`）・`description` を必須とし、任意で `required_arguments`・`allowed_arguments`・`enum_arguments`・`conditional_required_arguments`・`allowed_triggers`・`dedup_arguments` を指定できます。
+利用可能な能力は、カタログのトップレベル `capabilities` 配列で宣言できます（省略時は後方互換のため組み込み 5 能力を既定として使います）。各要素は `capability_id`・`effect`（`read` / `write` / `reply`）・`description` を必須とし、任意で `required_arguments`・`allowed_arguments`・`enum_arguments`・`conditional_required_arguments`・`allowed_triggers` を指定できます。既存経路の重複抑止用に `dedup_arguments` も受理しますが、直接協働経路では使用しません。
 
 ```json
 {
@@ -67,20 +67,21 @@ Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の
 常駐監視・HTTP サーバー・OpenClaw Gateway に依存せず、Bot が利用可能な接続 PC 上で都度起動する経路です。既存の `Outreach`・`dot-exchange`・`Host` はそのまま維持されます。
 
 - **Bot 向け呼び口（`Run-BotRuntime bot`）**:
-  - `bot start`: `--execution-config` と `--catalog` から対象 Bot の `primary` / `secondary` 設定を解決し、受付ID（`event-<sha256>`）の作業領域を準備して Agent Facade CLI を同期起動します。同一受付の再開時、`waiting` かつ操作 `claim` 既存なら再発行せず `waiting` を返し、未確定 `judging` 残存時は `stopped`（`interrupted_judgment`）を返します。
-  - `bot status`: 再起動や状態変更を行わず、保存済み状態と `claim` 状態を返します。
-  - `bot claim`: `--target operation|delivery|report`（`operation` / `delivery` は `--operation-id` 必須）に対して `FileMode.CreateNew` で原子マーカーを作成し、初回のみ `claimed: true` を返します（二重実行・`prepared` 二重投稿・停止報告の二重送信を防止）。
-  - `bot result`: 既処理 `operation_id` の同一結果再提出は冪等に現在状態を返します（不一致は `result_conflict`）。`Reply` 能力の結果では、`succeeded`（`delivery_reference` 必須）は `deliveries/<botId>.jsonl` に `confirmed`、`prepared` は未確認（`prepared`）として記録して再推論せず終了し、`failed` / `unavailable` / `unknown` は通知済み台帳へ書かず再送もせず `stopped`（`stage: "delivery"`）として返します。非 `Reply` のバッチ残りがある間は LLM を再起動せず次の `execute` を返し、消化後に同一 `selected_target`・`session_id`・`workspace` で継続します。
+  - `bot start`: `--execution-config` と `--catalog` から対象 Bot の `primary` / `secondary` 設定を解決し、受付ID（`event-<sha256>`）の作業領域を準備して Agent Facade CLI を同期起動します。同じ受付では保存済み状態を使い、保留中の操作は `waiting`（操作IDと要求）を返し、新規実行として再払い出ししません。未確定 `judging` の中断時は再起動せず `stopped`（`interrupted_judgment`）を返します。
+  - `bot status`: 再起動や状態変更を行わず、保存済み状態を返します。受付・セッション・操作IDは記録と結果の対応付けに使い、実行権として使いません。
+  - `bot result`: 対応する `operation_id` の実結果を保存します。受理済みの同一結果の再提出には保存済み状態を返し、受理済み結果との矛盾は `result_conflict` とします（`prepared` から実送達の確認・失敗・不明への更新を除く）。この確認は結果の取り違えを防ぐためで、外部操作を一度きりに制限するものではありません。`Reply` 能力の結果では、`succeeded`（`delivery_reference` 必須）は `deliveries/<botId>.jsonl` に `confirmed`、`prepared` は未確認（`prepared`）として記録して再推論せず終了し、`failed` / `unavailable` / `unknown` は通知済み台帳へ書かず再送もせず `stopped`（`stage: "delivery"`）として返します。非 `Reply` のバッチ残りがある間は LLM を再起動せず次の `execute` を返し、消化後に現在の `selected_target`・`session_id`・`workspace` で継続します。
 - **Agent 向け呼び口（`Run-BotRuntime agent`）**:
-  - `agent record-effect`: 直接外部書込みの実結果を単一 `effects` 台帳へ記録します（Bot 代行結果と共通の重複抑止）。
-  - `agent request-operations`: 宣言的能力・トリガー・引数・`Reply` 単独制約・重複検査を行い、`--record-status`（`synced` / `failed` / `not_applicable`）とともに確定します。Git の `push` 成功は操作引渡しの前提にしません。
+  - `agent record-effect`: 直接外部書込みの実結果を、Bot 代行結果と同じ `effects` 台帳へ記録します。引数の一致や同一バッチ内の重複を理由に実際の操作・結果を拒否しません。
+  - `agent request-operations`: 宣言的能力・トリガー・引数・`Reply` 単独制約を検査し、`--record-status`（`synced` / `failed` / `not_applicable`）とともに確定します。Git の `push` 成功は操作引渡しの前提にしません。
   - `agent complete`: `quiet` / `uncertain` / `updated` と理由・`--record-status` で確定します。
 - **実行先切替と確定優先・停止報告**:
-  - Facade CLI 終了後、最優先で `turn_committed` を確認します。確定済みであれば CLI 異常終了・タイムアウトでも確定判断を採用します。
-  - `turn_committed == false` での失敗時、①`turn == 1`、②`primary` 実行中かつ `secondary` 設定済み、③`turn_committed == false`、④`effects` 0件、⑤`workspace` 無変更、⑥Facade 応答が `status == "failed"` かつ `failure.kind == "usage_limit"` かつ `failure.workState == "not_started"` の全6条件を満たす場合のみ `secondary` へ1回切り替え、以後の同イベント継続ターンで固定します。次の独立イベントは再び `primary` から開始します。なお、`failure.kind == "usage_limit"` および `failure.workState` を返す Facade CLI（`codex_agent_facade` の拡張契約、`suusanex/codex_agent_facade#58` 相当）が必要です。旧 Facade CLI がこれらを返さない場合、本条件は満たされず安全側で `stopped`（切替なし）になります。
+  - Facade CLI の呼出し後に、最優先で `turn_committed` を確認します。確定済みであれば CLI 異常終了・タイムアウトでも確定判断を採用します。
+  - 判断未確定で、優先先の実行終了を確認でき、Facade 応答が `status == "failed"` かつ `failure.kind == "usage_limit"`、かつ代替先が設定されている場合に限り、同じ受付で一度だけ代替先へ切り替えます。初回・固有操作後の継続を問いません。作業の着手状況・既存の外部効果・作業領域の変更は条件にしません。一般的な 429、認証・通信エラー、タイムアウト、終了不明、型付き利用上限を返さない Facade 応答では切り替えません。
+  - 代替先は同じ `workspace` で新しいエージェントセッションを開始します。前任の CLI セッションIDを渡さず、元の依頼・役割・利用可能な操作・既存の要求や実結果・活動記録を参照させます。ファイル、Git、記録、および必要なら外部の反映状況を確認し、済んだ仕事を繰り返さず残りを進めます。成否不明を未実行扱いせず、重大な不利益があり得る状態を解消できなければ停止します。以後は代替先の同じセッションで継続します。セッションIDを確認できなければ新規起動せず停止し、次の独立した受付は優先先から始めます。
+  - 代替先なし・代替先の失敗・その他未解消の異常では、Bot が原因と確認済み／不明の状況を本人へ報告します。切替で解消した失敗は報告しません。通常・定期とも操作・配信・停止報告に実行権取得手順はありません。記録失敗を理由に業務や外部操作を最初から自動再実行しません。
   - 最終完了時点（`complete` または最終 `Reply` 受領時）で `record_sync == "failed"` が未解消の場合は、確定済み判断・送達状態を保持しつつ `pending-records/<botId>.jsonl` へ記録し、`stopped`（`stage: "record_sync"`, `reason_code: "record_sync_failed"`）として返します（正常な見送り `quiet` に見せません）。
   - すべての応答に `execution`（`configured`, `selected`, `session_id`, `attempts`, `fallback`）を含め、`stopped` 応答には `stop`（`stage`, `reason_code`, `is_usage_limit`, `fallback_decision`, `selected_target`, 秘密除去済み短文 `cause`, `confirmation_status`）を含めます。
-- **Git の分担**: `repository_path` 指定時は初回のみ `git worktree add --detach` で作業領域を作成します。Harness 自身は `git fetch` / `push`・差分審査・行マージを行わず、最新化・競合解決・commit・push と反映確認はエージェントが担当します。
+- **状態更新と Git の分担**: `bot` CLI と、起動されたエージェントが呼ぶ別プロセスの `agent` CLI が同じ受付状態を更新します。短い `state.lock` は、読み取り・変更・保存の間に操作結果・効果記録・確定済み判断を別の書き手が上書きしないために使い、Facade の実行全体や外部操作は囲みません。直接経路は `driver.lock` / `repo-worktree.lock` を使いません。`repository_path` 指定時は初回のみ `git worktree add --detach` で受付別の作業領域を作成します。Harness は作業領域の準備時に `origin` があれば対象ブランチを取得しますが、記録の最新化・競合解決・commit・push と反映確認はエージェントが担当します。
 
 ### 1. Outreach 経路（`start` / `result` / `publish` とターン確定 CLI）
 

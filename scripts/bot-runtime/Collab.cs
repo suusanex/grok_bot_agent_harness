@@ -26,7 +26,7 @@ static class Collab
             return new JsonObject
             {
                 ["interface"] = "bot",
-                ["commands"] = new JsonArray("start", "status", "claim", "result"),
+                ["commands"] = new JsonArray("start", "status", "result"),
                 ["usage"] = BotUsage()
             };
         }
@@ -36,13 +36,12 @@ static class Collab
         var eventKey = NeedFlag(flags, "event");
         var eventId = ComputeEventId(botId, eventKey);
         var eventDir = Path.Combine(dataRoot, "events", eventId);
-        var claimsDir = Path.Combine(eventDir, "claims");
 
         if (subcommand == "status")
             return BuildStatusResponse(eventDir, eventId, botId, eventKey);
 
-        if (subcommand == "claim")
-            return ExecuteClaim(claimsDir, eventId, flags);
+        if (subcommand is not ("start" or "result"))
+            throw new RuntimeFailure("usage", "Unknown bot command: " + subcommand + Environment.NewLine + BotUsage());
 
         catalog ??= BotCatalog.Resolve(flags);
         var bot = catalog.GetBot(botId);
@@ -51,35 +50,19 @@ static class Collab
         var runner = facadeRunner ?? FacadeClient.RunAsync;
 
         Directory.CreateDirectory(eventDir);
-        Directory.CreateDirectory(claimsDir);
         Directory.CreateDirectory(Path.Combine(eventDir, "scratch"));
         Directory.CreateDirectory(Path.Combine(eventDir, "results"));
 
-        using var driverLock = new ExclusiveLock(Path.Combine(eventDir, "driver.lock"));
         var state = LoadStateUnderLock(eventDir);
 
         if (subcommand == "start")
         {
-            var trigger = NeedFlag(flags, "trigger");
-            if (trigger is not ("chat" or "routine"))
-                throw new RuntimeFailure("usage", "Expected --trigger chat or routine.");
-            var text = await File.ReadAllTextAsync(NeedFlag(flags, "text-file"), Utf8NoBom, cancellationToken);
-            var replyTo = flags.GetValueOrDefault("reply-to");
-            if (string.IsNullOrWhiteSpace(replyTo)) replyTo = null;
-
             var phase = GetPhase(state);
             if (phase != "new")
             {
-                var inputPath = Path.Combine(eventDir, "input.txt");
-                var existingInput = File.Exists(inputPath) ? await File.ReadAllTextAsync(inputPath, Utf8NoBom, cancellationToken) : "";
-                if (!string.Equals(JsonHelp.OptionalString(state, "trigger"), trigger, StringComparison.Ordinal)
-                    || !string.Equals(JsonHelp.OptionalString(state, "reply_to"), replyTo, StringComparison.Ordinal)
-                    || !string.Equals(existingInput, text, StringComparison.Ordinal))
-                    throw new RuntimeFailure("event_conflict", "Event already exists with a different trigger, reply_to, or input text.");
-
                 if (phase == "preparing")
                 {
-                    var retryWorkspace = await PrepareWorkspaceAsync(dataRoot, eventDir, config, cancellationToken);
+                    var retryWorkspace = await PrepareWorkspaceAsync(eventDir, config);
                     state["workspace_path"] = retryWorkspace;
                     state["has_git_workspace"] = !string.IsNullOrWhiteSpace(config.RepositoryPath);
                     SaveStateUnderLock(eventDir, state);
@@ -87,14 +70,19 @@ static class Collab
                 }
                 if (phase == "turn_committed")
                     return await ApplyTurnSubmissionAsync(eventDir, dataRoot, eventId, bot, catalog, config, runner, state, cancellationToken);
-                if (phase == "waiting")
-                    return BuildWaitingOrExecute(eventDir, eventId, state);
                 if (phase == "judging")
                     return StopEvent(eventDir, eventId, state, "judgment", "interrupted_judgment", isUsageLimit: false, "not_applicable", "Agent turn was interrupted without committing.");
                 return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
             }
 
             // 初回受付の初期化
+            var trigger = NeedFlag(flags, "trigger");
+            if (trigger is not ("chat" or "routine"))
+                throw new RuntimeFailure("usage", "Expected --trigger chat or routine.");
+            var text = await File.ReadAllTextAsync(NeedFlag(flags, "text-file"), Utf8NoBom, cancellationToken);
+            var replyTo = flags.GetValueOrDefault("reply-to");
+            if (string.IsNullOrWhiteSpace(replyTo)) replyTo = null;
+
             await File.WriteAllTextAsync(Path.Combine(eventDir, "input.txt"), text, Utf8NoBom, cancellationToken);
             state["event_id"] = eventId;
             state["bot_id"] = bot.BotId;
@@ -117,7 +105,7 @@ static class Collab
             state["phase"] = "preparing";
             SaveStateUnderLock(eventDir, state);
 
-            var workspace = await PrepareWorkspaceAsync(dataRoot, eventDir, config, cancellationToken);
+            var workspace = await PrepareWorkspaceAsync(eventDir, config);
             state["workspace_path"] = workspace;
             state["has_git_workspace"] = !string.IsNullOrWhiteSpace(config.RepositoryPath);
             SaveStateUnderLock(eventDir, state);
@@ -194,7 +182,7 @@ static class Collab
             recordedResults[opId] = rawHash;
 
             var effects = EnsureArray(state, "effects");
-            ExternalEffects.RecordReceipt(effects, operation, receipt, currentStep, catalog);
+            ExternalEffects.RecordReceipt(effects, operation, receipt, currentStep, catalog, resultFileName);
 
             var batchResultFiles = EnsureArray(state, "last_batch_result_files");
             batchResultFiles.Add((JsonNode)JsonValue.Create(Path.Combine(eventDir, "results", resultFileName))!);
@@ -249,29 +237,13 @@ static class Collab
 
             // 非 Reply 操作の完了: キューに残りがあれば LLM を起動せず次の execute を払い出す。
             var pending = EnsureArray(state, "pending_operations");
-            while (pending.Count > 0)
+            if (pending.Count > 0)
             {
                 var nextEntry = JsonHelp.CloneObject((JsonObject)pending[0]!);
                 pending.RemoveAt(0);
                 var nextStep = nextEntry["step"]!.GetValue<int>();
                 var nextOpId = JsonHelp.RequiredString(nextEntry, "operation_id");
                 var nextOp = JsonHelp.RequiredObject(nextEntry, "operation");
-                var duplicate = ExternalEffects.Duplicate(effects, nextOp, catalog);
-                if (duplicate is not null)
-                {
-                    var dupFile = Path.Combine(eventDir, "results", $"result-{nextStep}.json");
-                    var dupPayload = new JsonObject
-                    {
-                        ["operation_id"] = nextOpId,
-                        ["status"] = "not_dispatched",
-                        ["reason"] = "duplicate_effect",
-                        ["original_status"] = duplicate["status"]?.DeepClone()
-                    };
-                    await File.WriteAllTextAsync(dupFile, JsonHelp.Write(dupPayload), Utf8NoBom, cancellationToken);
-                    batchResultFiles.Add((JsonNode)JsonValue.Create(dupFile)!);
-                    continue;
-                }
-
                 state["step"] = nextStep;
                 state["operation_id"] = nextOpId;
                 state["operation"] = nextOp.DeepClone();
@@ -279,6 +251,12 @@ static class Collab
                 SaveStateUnderLock(eventDir, state);
                 return BuildExecuteResponse(eventId, state);
             }
+
+            // 引き継ぎ先のセッションを再開できない場合、結果を保存して停止する。
+            if (JsonHelp.OptionalString(state, "selected_role") == "secondary"
+                && string.IsNullOrWhiteSpace(JsonHelp.OptionalString(state, "session_id")))
+                return StopEvent(eventDir, eventId, state, "judgment", "session_unconfirmed", isUsageLimit: false,
+                    "not_applicable", "The secondary session ID is unavailable; do not start a new session.");
 
             // バッチ内の全操作が消化されたため、同一ターゲット・同一セッション・同一ワークスペースで継続ターンを起動する。
             return await RunTurnAsync(eventDir, dataRoot, eventId, bot, catalog, config, resolvedTargets, runner, state, cancellationToken);
@@ -321,10 +299,9 @@ static class Collab
             return WithStateLock(eventDir, state =>
             {
                 RequireActiveTurn(eventDir, eventId, state, turnToken);
-                var resolvedCatalog = catalog ?? ResolveCatalogFromStateOrFlags(flags, state);
                 var turn = state["turn"]?.GetValue<int>() ?? 1;
                 var effects = EnsureArray(state, "effects");
-                ExternalEffects.RecordAgentEffect(effects, turn, kind, args, status, evidence, resolvedCatalog);
+                ExternalEffects.AppendAgentEffect(effects, turn, kind, args, status, evidence);
                 SaveState(eventDir, state);
                 return new JsonObject
                 {
@@ -358,8 +335,6 @@ static class Collab
                 var bot = resolvedCatalog.GetBot(JsonHelp.RequiredString(state, "bot_id"));
                 var trigger = JsonHelp.OptionalString(state, "trigger");
                 var allowed = bot.AllowedCapabilities(resolvedCatalog, trigger);
-                var effects = state["effects"] as JsonArray ?? new JsonArray();
-                var batchWriteKeys = new HashSet<string>(StringComparer.Ordinal);
 
                 for (var i = 0; i < operations.Count; i++)
                 {
@@ -373,19 +348,6 @@ static class Collab
                     if (capDef.Effect == CapabilityEffect.Reply && operations.Count != 1)
                         throw new RuntimeFailure("decision", $"Reply capability '{capId}' cannot be batched with other operations.");
                     BotCatalog.ValidateArguments(capDef, opArgs);
-
-                    var dup = ExternalEffects.Duplicate(effects, opObj, resolvedCatalog);
-                    if (dup is not null)
-                    {
-                        var prevStatus = dup["status"]?.ToString() ?? "unknown";
-                        throw new RuntimeFailure("duplicate_effect", $"Operation {i} ('{capId}') duplicates an already recorded external effect (status='{prevStatus}').");
-                    }
-                    if (ExternalEffects.IsTrackedEffect(capId, resolvedCatalog))
-                    {
-                        var dedupToken = capId + "\0" + ExternalEffects.Key(capId, opArgs, resolvedCatalog);
-                        if (!batchWriteKeys.Add(dedupToken))
-                            throw new RuntimeFailure("duplicate_effect", $"Duplicate write operation '{capId}' within the same batch.");
-                    }
                 }
 
                 state["turn_submission"] = new JsonObject
@@ -473,17 +435,17 @@ static class Collab
             : resolvedTargets.Primary;
         state["selected_target"] = target.ToJson();
         var sessionId = JsonHelp.OptionalString(state, "session_id");
+        var handoff = false;
 
         while (true)
         {
-            var baseline = await CaptureWorkspaceBaselineAsync(workspace, hasGit);
             var turnToken = Guid.NewGuid().ToString("N");
             state["turn_token"] = turnToken;
             state["turn_committed"] = false;
             state["phase"] = "judging";
             SaveStateUnderLock(eventDir, state);
 
-            var prompt = BuildPrompt(eventDir, dataRoot, eventId, bot, catalog, config, workspace, hasGit, turn, turnToken, state);
+            var prompt = BuildPrompt(eventDir, dataRoot, eventId, bot, catalog, config, workspace, hasGit, turn, turnToken, state, handoff);
             var roundDir = Path.Combine(eventDir, "agent", $"turn-{turn}-{role}");
             Directory.CreateDirectory(roundDir);
             await File.WriteAllTextAsync(Path.Combine(roundDir, "prompt.md"), prompt, Utf8NoBom, cancellationToken);
@@ -496,7 +458,17 @@ static class Collab
                 sessionId,
                 AutoApprove: true,
                 config.TimeoutSeconds);
-            var outcome = await runner(runInput, cancellationToken);
+            FacadeRunOutcome outcome;
+            try
+            {
+                outcome = await runner(runInput, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelling the synchronous wait does not prove that the CLI has exited.
+                outcome = new FacadeRunOutcome("cancelled", -1, null, null, null, null, null,
+                    null, null, "CLI wait was cancelled; agent termination is unconfirmed.", "", "");
+            }
 
             // 試行履歴を記録（生ログ本文は保持せずメタ情報と短文サマリのみ）
             var attemptObj = new JsonObject
@@ -507,7 +479,6 @@ static class Collab
                 ["status"] = outcome.Status,
                 ["process_exit_code"] = outcome.ProcessExitCode,
                 ["failure_kind"] = outcome.Failure?.Kind is null ? null : JsonValue.Create(outcome.Failure.Kind),
-                ["work_state"] = outcome.Failure?.WorkState is null ? null : JsonValue.Create(outcome.Failure.WorkState),
                 ["session_id"] = (outcome.SessionId ?? outcome.Recovery?.SessionId) is string sid ? JsonValue.Create(sid) : null,
                 ["at_utc"] = DateTimeOffset.UtcNow.ToString("O")
             };
@@ -539,19 +510,8 @@ static class Collab
                     "not_applicable", "Agent exited cleanly without committing via agent request-operations or agent complete.");
             }
 
-            var isUsageLimit = string.Equals(outcome.Failure?.Kind, "usage_limit", StringComparison.Ordinal);
-            var effectsCount = (state["effects"] as JsonArray)?.Count ?? 0;
-            var afterBaseline = await CaptureWorkspaceBaselineAsync(workspace, hasGit);
-            var workspaceUnchanged = string.Equals(baseline, afterBaseline, StringComparison.Ordinal);
-
-            var fallbackDecision = EvaluateFallbackDecision(
-                turn,
-                role,
-                resolvedTargets.Secondary is not null,
-                committed,
-                effectsCount,
-                workspaceUnchanged,
-                outcome);
+            var isUsageLimit = outcome.Status == "failed" && outcome.Failure?.Kind == "usage_limit";
+            var fallbackDecision = EvaluateFallbackDecision(role, resolvedTargets.Secondary is not null, outcome);
 
             if (fallbackDecision == "switched")
             {
@@ -559,13 +519,14 @@ static class Collab
                 role = "secondary";
                 target = resolvedTargets.Secondary!;
                 sessionId = null;
+                handoff = true;
                 state["selected_role"] = role;
                 state["selected_target"] = target.ToJson();
                 state.Remove("session_id");
                 state["fallback"] = new JsonObject
                 {
                     ["switched"] = true,
-                    ["reason"] = "primary_pre_work_usage_limit",
+                    ["reason"] = "primary_usage_limit",
                     ["from"] = resolvedTargets.Primary.ToJson(),
                     ["to"] = target.ToJson()
                 };
@@ -581,25 +542,11 @@ static class Collab
         }
     }
 
-    internal static string EvaluateFallbackDecision(
-        int turn,
-        string role,
-        bool hasSecondary,
-        bool turnCommitted,
-        int effectsCount,
-        bool workspaceUnchanged,
-        FacadeRunOutcome outcome)
+    internal static string EvaluateFallbackDecision(string role, bool hasSecondary, FacadeRunOutcome outcome)
     {
+        if (outcome.Status != "failed" || outcome.Failure?.Kind != "usage_limit") return "not_usage_limit_failure";
         if (role != "primary") return "secondary_already_selected";
-        if (!hasSecondary) return "no_secondary_configured";
-        if (turn != 1) return "not_first_turn";
-        if (turnCommitted) return "turn_already_committed";
-        if (effectsCount > 0) return "external_effects_recorded";
-        if (!workspaceUnchanged) return "workspace_modified";
-        if (!string.Equals(outcome.Status, "failed", StringComparison.Ordinal)) return "not_usage_limit_failure";
-        if (!string.Equals(outcome.Failure?.Kind, "usage_limit", StringComparison.Ordinal)) return "not_usage_limit_failure";
-        if (!string.Equals(outcome.Failure?.WorkState, "not_started", StringComparison.Ordinal)) return "work_state_not_confirmed_unstarted";
-        return "switched";
+        return hasSecondary ? "switched" : "no_secondary_configured";
     }
 
     private static async Task<JsonObject> ApplyTurnSubmissionAsync(
@@ -684,7 +631,8 @@ static class Collab
         bool hasGit,
         int turn,
         string turnToken,
-        JsonObject state)
+        JsonObject state,
+        bool handoff)
     {
         var cli = AgentAdapter.BuildRuntimeCommand();
         var scratchDir = Path.Combine(eventDir, "scratch");
@@ -711,7 +659,7 @@ static class Collab
             ? $"記録・記憶の反映（Git）: 作業領域 {workspace}（対象ブランチ {config.Branch}）であなた自身が最新化（git fetch origin {config.Branch}）、通常の Git での競合解決、許可された記憶・履歴・活動記録の commit・push と反映確認を行ってください。成功なら --record-status synced、失敗なら --record-status failed --record-note \"<理由>\" を付けて確定してください。記録反映に失敗しても、実行済み・成否不明の外部操作は繰り返さないでください。"
             : "記録・記憶の反映: この設定では Git リポジトリは未指定です。変更不要または別管理なら --record-status not_applicable を付けて確定してください。";
 
-        if (turn == 1)
+        if (turn == 1 || handoff)
         {
             var rolePath = Path.Combine(workspace, "bots", bot.BotId, "role.md");
             var inputText = File.Exists(Path.Combine(eventDir, "input.txt"))
@@ -722,8 +670,17 @@ static class Collab
                 .ToArray();
             var refBlock = refPaths.Length > 0 ? "参考資料:\n" + string.Join("\n", refPaths) + "\n" : "";
 
+            var handoffNote = handoff ? $"""
+                前任は利用上限で終了しました。これは同じ受付の引き継ぎです。
+                作業領域のファイル・Git・活動記録、既存の操作要求（{scratchDir}）と実結果（{Path.Combine(eventDir, "results")}）、
+                受付状態（{Path.Combine(eventDir, "state.json")}）、必要なら外部の反映状況を確認してください。
+                {string.Join("\n", (state["last_batch_result_files"] as JsonArray ?? new JsonArray()).Select(node => "- " + node!.GetValue<string>()))}
+                済んだ作業を不必要に繰り返さず、残りを進めてください。
+                成否不明を未実行と決めつけず、重大な不利益があり得て判断できない場合は停止して報告してください。
+
+                """ : "";
             return $"""
-                あなたは {bot.BotId} の調査・判断担当です。作業領域: {workspace}
+                {handoffNote}あなたは {bot.BotId} の調査・判断担当です。作業領域: {workspace}
                 役割定義: {rolePath}
                 {AgentAdapter.TaskBoundary}
 
@@ -780,10 +737,8 @@ static class Collab
     }
 
     private static async Task<string> PrepareWorkspaceAsync(
-        string dataRoot,
         string eventDir,
-        ExecutionConfig config,
-        CancellationToken cancellationToken)
+        ExecutionConfig config)
     {
         var workspace = Path.Combine(eventDir, "workspace");
         if (string.IsNullOrWhiteSpace(config.RepositoryPath))
@@ -799,7 +754,6 @@ static class Collab
         if (File.Exists(Path.Combine(workspace, ".git")) || Directory.Exists(Path.Combine(workspace, ".git")))
             return workspace;
 
-        using var wtLock = new ExclusiveLock(Path.Combine(dataRoot, "locks", "repo-worktree.lock"));
         if ((await GitProcess.RunAsync(repoPath, "remote", "get-url", "origin")).Code == 0)
             await GitProcess.RunAsync(repoPath, "fetch", "--quiet", "origin", config.Branch);
 
@@ -811,28 +765,6 @@ static class Collab
 
         await GitProcess.RequiredAsync(repoPath, "worktree", "add", "--detach", workspace, startRevision);
         return workspace;
-    }
-
-    private static async Task<string> CaptureWorkspaceBaselineAsync(string workspace, bool hasGit)
-    {
-        if (hasGit)
-        {
-            var head = await GitProcess.RunAsync(workspace, "rev-parse", "HEAD");
-            var status = await GitProcess.RunAsync(workspace, "status", "--porcelain", "-z", "-uall", "--ignored");
-            if (head.Code != 0 || status.Code != 0)
-                return "unreadable:" + Guid.NewGuid().ToString("N");
-            return Hashing.Sha256(head.Stdout.Trim() + "\0" + status.Stdout);
-        }
-
-        if (!Directory.Exists(workspace)) return "missing";
-        var sb = new StringBuilder();
-        foreach (var file in Directory.EnumerateFiles(workspace, "*", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.Ordinal))
-        {
-            var rel = Path.GetRelativePath(workspace, file).Replace('\\', '/');
-            var bytes = await File.ReadAllBytesAsync(file);
-            sb.Append(rel).Append(':').Append(Hashing.Sha256(bytes)).Append('\n');
-        }
-        return Hashing.Sha256(sb.ToString());
     }
 
     private static void AppendDeliveryLedger(
@@ -877,51 +809,6 @@ static class Collab
         File.AppendAllText(Path.Combine(dir, SanitizeToken(botId) + ".jsonl"), record.ToJsonString() + "\n", Utf8NoBom);
     }
 
-    private static JsonObject ExecuteClaim(string claimsDir, string eventId, Dictionary<string, string> flags)
-    {
-        var target = NeedFlag(flags, "target");
-        string fileName = target switch
-        {
-            "operation" => $"op-{SanitizeToken(NeedFlag(flags, "operation-id"))}.json",
-            "delivery" => $"delivery-{SanitizeToken(NeedFlag(flags, "operation-id"))}.json",
-            "report" => "report.json",
-            _ => throw new RuntimeFailure("usage", "Expected --target operation, delivery, or report.")
-        };
-
-        Directory.CreateDirectory(claimsDir);
-        var markerPath = Path.Combine(claimsDir, fileName);
-        try
-        {
-            using var stream = new FileStream(markerPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            var payload = new JsonObject
-            {
-                ["event_id"] = eventId,
-                ["target"] = target,
-                ["operation_id"] = flags.GetValueOrDefault("operation-id"),
-                ["claimed_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
-            };
-            var bytes = Utf8NoBom.GetBytes(JsonHelp.Write(payload));
-            stream.Write(bytes, 0, bytes.Length);
-            return new JsonObject
-            {
-                ["claimed"] = true,
-                ["event_id"] = eventId,
-                ["target"] = target,
-                ["marker"] = markerPath
-            };
-        }
-        catch (IOException)
-        {
-            return new JsonObject
-            {
-                ["claimed"] = false,
-                ["event_id"] = eventId,
-                ["target"] = target,
-                ["marker"] = markerPath
-            };
-        }
-    }
-
     private static JsonObject BuildStatusResponse(string eventDir, string eventId, string botId, string eventKey)
     {
         var statePath = Path.Combine(eventDir, "state.json");
@@ -936,29 +823,7 @@ static class Collab
             };
         }
         var state = JsonHelp.ParseObject(File.ReadAllText(statePath, Utf8NoBom));
-        var response = BuildTerminalOrCurrentResponse(eventDir, eventId, state);
-        var claimsDir = Path.Combine(eventDir, "claims");
-        response["claims"] = new JsonObject
-        {
-            ["report_claimed"] = File.Exists(Path.Combine(claimsDir, "report.json"))
-        };
-        return response;
-    }
-
-    private static JsonObject BuildWaitingOrExecute(string eventDir, string eventId, JsonObject state)
-    {
-        var opId = JsonHelp.OptionalString(state, "operation_id");
-        if (!string.IsNullOrWhiteSpace(opId) && File.Exists(Path.Combine(eventDir, "claims", $"op-{SanitizeToken(opId)}.json")))
-        {
-            return new JsonObject
-            {
-                ["status"] = "waiting",
-                ["event_id"] = eventId,
-                ["operation_id"] = opId,
-                ["execution"] = BuildExecutionInfo(state)
-            };
-        }
-        return BuildExecuteResponse(eventId, state);
+        return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
     }
 
     private static JsonObject BuildExecuteResponse(string eventId, JsonObject state) => new()
@@ -1152,6 +1017,8 @@ static class Collab
     private static T WithStateLock<T>(string eventDir, Func<JsonObject, T> action)
     {
         Directory.CreateDirectory(eventDir);
+        // Multiple agent CLI invocations can record effects concurrently; serialize state updates,
+        // not agent execution. The driver uses the same short lock for its state writes.
         using var guard = new ExclusiveLock(Path.Combine(eventDir, "state.lock"));
         var statePath = Path.Combine(eventDir, "state.json");
         var state = File.Exists(statePath) ? JsonHelp.ParseObject(File.ReadAllText(statePath, Utf8NoBom)) : new JsonObject();
@@ -1198,7 +1065,6 @@ static class Collab
         """
         bot start  --execution-config <file> --data-root <dir> --bot <id> --event <key> --trigger <chat|routine> --text-file <file> [--catalog <file> --reply-to <opId> --facade-cli <path> --repo <path> --branch <name> --timeout-seconds <n>]
         bot status --data-root <dir> --bot <id> --event <key>
-        bot claim  --data-root <dir> --bot <id> --event <key> --target <operation|delivery|report> [--operation-id <opId>]
         bot result --execution-config <file> --data-root <dir> --bot <id> --event <key> --result-file <file> [--catalog <file> --facade-cli <path> --repo <path> --branch <name> --timeout-seconds <n>]
         """;
 

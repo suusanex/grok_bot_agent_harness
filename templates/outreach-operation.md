@@ -44,7 +44,7 @@ Grok Bot のチャットと定期 Routine は、同じ C# エントリポイン�
 
 ## 接続 PC 直接協働経路 (`bot` / `agent` + Agent Facade CLI)
 
-常駐監視・OpenClaw Gateway に依存せず接続 PC 上で都度起動する場合は、`Run-BotRuntime bot start|status|claim|result` と `Run-BotRuntime agent record-effect|request-operations|complete` を使用する。Dot 側指示は [dot-direct-apply-in-chat.md](dot-direct-apply-in-chat.md) と [Render-DotDirectApply.ps1](../scripts/Render-DotDirectApply.ps1) にパラメータ JSON を与えて生成する。
+常駐監視・OpenClaw Gateway に依存せず接続 PC 上で都度起動する場合は、`Run-BotRuntime bot start|status|result` と `Run-BotRuntime agent record-effect|request-operations|complete` を使用する。Dot 側指示は [dot-direct-apply-in-chat.md](dot-direct-apply-in-chat.md) と [Render-DotDirectApply.ps1](../scripts/Render-DotDirectApply.ps1) にパラメータ JSON を与えて生成する。
 
 ## Business 版 Dot ファイル交換経路 (`dot-exchange`)
 

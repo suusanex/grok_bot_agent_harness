@@ -87,7 +87,7 @@ static class ExternalEffects
         return FindDuplicate(effects, kind, JsonHelp.RequiredObject(operation, "arguments"), catalog);
     }
 
-    public static void RecordReceipt(JsonArray effects, JsonObject operation, JsonObject receipt, int step, BotCatalog? catalog = null)
+    public static void RecordReceipt(JsonArray effects, JsonObject operation, JsonObject receipt, int step, BotCatalog? catalog = null, string? evidenceFile = null)
     {
         var kind = JsonHelp.RequiredString(operation, "capability_id");
         if (!IsTrackedEffect(kind, catalog)) return;
@@ -98,14 +98,13 @@ static class ExternalEffects
             ["arguments"] = operation["arguments"]!.DeepClone(),
             ["status"] = receipt["status"]!.DeepClone(),
             ["operation_id"] = receipt["operation_id"]!.DeepClone(),
-            ["evidence"] = $"result-{step}.json"
+            ["evidence"] = evidenceFile ?? $"result-{step}.json"
         });
     }
 
     public static void RecordAgentEffect(JsonArray effects, int turn, string kind, JsonObject args, string status, string evidence, BotCatalog? catalog = null)
     {
-        if (status is not ("succeeded" or "unknown" or "failed" or "unavailable"))
-            throw new RuntimeFailure("decision", "Invalid external effect status: " + status);
+        ValidateAgentEffectStatus(status);
         _ = Key(kind, args, catalog);
         if (FindDuplicate(effects, kind, args, catalog) is JsonObject existing)
         {
@@ -115,6 +114,12 @@ static class ExternalEffects
             throw new RuntimeFailure("duplicate_effect",
                 $"Duplicate external effect for '{kind}': already recorded with status '{prevStatus}'{suffix}.");
         }
+        AppendAgentEffect(effects, turn, kind, args, status, evidence);
+    }
+
+    public static void AppendAgentEffect(JsonArray effects, int turn, string kind, JsonObject args, string status, string evidence)
+    {
+        ValidateAgentEffectStatus(status);
         effects.Add((JsonNode)new JsonObject
         {
             ["source"] = "agent",
@@ -124,6 +129,12 @@ static class ExternalEffects
             ["status"] = status,
             ["evidence"] = evidence
         });
+    }
+
+    private static void ValidateAgentEffectStatus(string status)
+    {
+        if (status is not ("succeeded" or "unknown" or "failed" or "unavailable"))
+            throw new RuntimeFailure("decision", "Invalid external effect status: " + status);
     }
 }
 

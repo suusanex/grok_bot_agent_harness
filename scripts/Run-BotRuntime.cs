@@ -192,7 +192,7 @@ static class BotRuntimeEntry
     private static string Usage() =>
         """
         Catalog option (all runtime commands): [--catalog <file>] (defaults to ./bots/catalog.json)
-        Direct Collab (Bot):   bot start | status | claim | result --data-root <dir> --bot <id> --event <key> [...]
+        Direct Collab (Bot):   bot start | status | result --data-root <dir> --bot <id> --event <key> [...]
         Direct Collab (Agent): agent record-effect | request-operations | complete --data-root <dir> --event-id <id> --turn-token <tok> [...]
         Outreach: start | result | publish --bot --event --data-root --remote [--branch main --catalog <file> --openclaw-agent <id>]
         start: --trigger --text-file; result: --result-file

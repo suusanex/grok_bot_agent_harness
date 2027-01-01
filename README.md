@@ -52,7 +52,7 @@ Bot-specific definitions, roles, memory, and operational history stay in your pr
 - **Agent-led investigation and reasoning**: The backend chooses sources, tools and attempts under its own permissions. The catalog defines operations the caller can perform, not an allowlist for the agent.
 - **Separation via external catalog (`bots/catalog.json`)**: Declare per-bot subsets of the 5 built-in capabilities, memory resources, reference files, and capability description overrides without modifying the shared runtime.
 - **Three integration paths**:
-  - **Direct collaboration path (`bot` / `agent` + `Render-DotDirectApply.ps1`)**: On-demand CLI invoked from a connected PC via [Agent Facade CLI](https://github.com/suusanex/codex_agent_facade) without resident polling or gateway dependency; supports declarative capabilities, execution config (`primary` / `secondary`), pre-work usage-limit fallback, claim markers, and structured stop reporting.
+  - **Direct collaboration path (`bot` / `agent` + `Render-DotDirectApply.ps1`)**: On-demand CLI invoked from a connected PC via [Agent Facade CLI](https://github.com/suusanex/codex_agent_facade) without resident polling or gateway dependency; supports declarative capabilities, execution config (`primary` / `secondary`), one-time handoff on an explicit usage-limit failure, including after operations, and structured stop reporting.
   - **Outreach path (`start` / `result` / `publish`)**: Standard CLI flow via Grok CLI / Grok Build or OpenClaw Gateway.
   - **Dot file-exchange path (`dot-exchange` + `Render-DotApply.ps1`)**: A resident host for Business Dot communicating over shared `request.json` / `result-<opId>.json` files, paired with a setup prompt renderer.
 

@@ -26,21 +26,22 @@ $inputPath = Join-Path $inputDir "$bot-$eventFileKey.txt"
 if (!(Test-Path -LiteralPath $inputPath -PathType Leaf)) {
     [IO.File]::WriteAllText($inputPath, $rawUserText, $utf8)
 }
-```
-
+$rawOutput = & {
 {{CHAT_START_CALL}}
+}
+```
 
 終了コード 0 で返る JSON を `$resp = $rawOutput | ConvertFrom-Json` で読み、その `status` に従う（同じ受付の途中断絶や状態照会には `bot status` を使う）。
 ・`finished`: 終了。`outcome` が `quiet`・`uncertain` の場合は{{QUIET_LABEL}}を送らない。`delivery_status` が `confirmed`（送達確認済み）か `prepared`（準備済み・実送達未確認）かを区別する。
-・`waiting`: 先行実行中の操作を重複実行せず、`bot status` または元の実行結果の回収を待つ。
-・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、まず `& $runtimeExe bot claim --data-root $dataRoot --bot $bot --event $eventId --target operation --operation-id $opId` を呼ぶ。`claimed` が `true` のときだけ指定操作を1回実行する。`false` の場合は再実行しない。
+・`waiting`: 手元の実結果を回収できる場合は `bot result` に渡す。成否が不明な操作を未実行とみなさず、解消できなければ停止して本人へ報告する。
+・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、指定操作を実行する。中断後は既存の結果や記録を確認し、済んだ操作を不必要に繰り返さない。成否不明を未実行とみなさない。
 業務上の調査・既出判定・抑制判断を Bot 側でやり直したり、chat 履歴等を理由に返信操作を独断で抑止したりしない。
 {{CAPABILITY_BULLETS}}
-・返信能力（`native-reply` 等）で送達確認を取れない環境では、`status = "prepared"` を `bot result` へ渡したあと、`bot claim --data-root $dataRoot --bot $bot --event $eventId --target delivery --operation-id $opId` の `claimed` が `true` のときだけ指定本文を1回投稿する。`false` の場合は再送しない。実送達を確認できた場合のみ `delivery_reference` 付きの `status = "succeeded"` を渡す。
+・返信能力（`native-reply` 等）で送達確認を取れない環境では、`status = "prepared"` を `bot result` へ渡して返信準備の記録を確認してから、指定本文を1回投稿する。既に投稿済み、または投稿したか不明なら再送しない。実送達を確認できた場合のみ `delivery_reference` 付きの `status = "succeeded"` を渡す。
 操作結果 JSON（`operation_id`, `status = succeeded|failed|unavailable|unknown|prepared`, 取得内容または失敗理由）は UTF-8（BOMなし）で `$resultPath` へ保存し、`& $runtimeExe bot result --catalog $catalog --execution-config $execConfig --data-root $dataRoot --bot $bot --event $eventId --result-file $resultPath` を呼ぶ。返った JSON が再び `execute` の間は `$resp`・`$opId`・`$resultPath` を更新して同じ手順で順次処理する。
 ・`stopped`: 再依頼や自動再実行をせず、失敗したバックエンドの再起動にも依存せず、次の停止報告ルールで本人へ1回報告する。
 
-未解消停止・配信失敗/不明・記憶反映失敗・CLI 自体を起動できない PC 接続/PowerShell 障害で終える場合は、まず可能であれば `& $runtimeExe bot claim --data-root $dataRoot --bot $bot --event $eventId --target report` を呼び（CLI 自体が起動不能な場合はこの呼出し不可としてそのまま進む）、`claimed` が `true` のとき（または CLI 起動不能時）だけ、本人のこのチャットへ同じ受付につき1回、受付日時（日本時間）、停止段階、実行先（判明時）、確認できた原因（利用上限と判定できた場合はその旨）、受付・判断・外部操作・記録反映・送達の確認状況（不明は不明）を簡潔に報告する。生ログ全文や秘密情報は転載しない。正常な見送りや、利用上限切替で解消した失敗は障害として通知しない。{{CHAT_ZERO_NOTICE_TAIL}}
+未解消停止・配信失敗/不明・記憶反映失敗・CLI 自体を起動できない PC 接続/PowerShell 障害で終える場合は、本人のこのチャットへ同じ受付につき1回、受付日時（日本時間）、停止段階、実行先（判明時）、確認できた原因（利用上限と判定できた場合はその旨）、受付・判断・外部操作・記録反映・送達の確認状況（不明は不明）を簡潔に報告する。生ログ全文や秘密情報は転載しない。正常な見送りや、利用上限切替で解消した失敗は障害として通知しない。{{CHAT_ZERO_NOTICE_TAIL}}
 
 ## {{ROUTINE_HEADING}}
 
@@ -68,13 +69,13 @@ $rawOutput = & $runtimeExe bot start --catalog $catalog --execution-config $exec
 
 終了コード 0 で返る JSON を `$resp = $rawOutput | ConvertFrom-Json` で読み、その `status` に従う（同じ受付の途中断絶や状態照会には `bot status` を使う）。
 ・`finished`: 終了。`outcome` が `quiet`・`uncertain` の場合は{{QUIET_LABEL}}を送らず静かに終える。`delivery_status` が `confirmed`（送達確認済み）か `prepared`（準備済み・実送達未確認）かを区別する。
-・`waiting`: 先行実行中の操作を重複実行せず、`bot status` または元の実行結果の回収を待つ。
-・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、まず `& $runtimeExe bot claim --data-root $dataRoot --bot $bot --event $eventId --target operation --operation-id $opId` を呼ぶ。`claimed` が `true` のときだけ指定操作を1回実行する。`false` の場合は再実行しない。
+・`waiting`: 手元の実結果を回収できる場合は `bot result` に渡す。成否が不明な操作を未実行とみなさず、解消できなければ停止して本人へ報告する。
+・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、指定操作を実行する。中断後は既存の結果や記録を確認し、済んだ操作を不必要に繰り返さない。成否不明を未実行とみなさない。
 業務上の調査・既出判定・抑制判断を Bot 側でやり直したり、chat 履歴等を理由に返信操作を独断で抑止したりしない。
 {{CAPABILITY_BULLETS}}
-・返信能力（`native-reply` 等）で送達確認を取れない環境では、`status = "prepared"` を `bot result` へ渡したあと、`bot claim --data-root $dataRoot --bot $bot --event $eventId --target delivery --operation-id $opId` の `claimed` が `true` のときだけ指定本文を1回投稿する。`false` の場合は再送しない。実送達を確認できた場合のみ `delivery_reference` 付きの `status = "succeeded"` を渡す。
+・返信能力（`native-reply` 等）で送達確認を取れない環境では、`status = "prepared"` を `bot result` へ渡して返信準備の記録を確認してから、指定本文を1回投稿する。既に投稿済み、または投稿したか不明なら再送しない。実送達を確認できた場合のみ `delivery_reference` 付きの `status = "succeeded"` を渡す。
 操作結果 JSON（`operation_id`, `status = succeeded|failed|unavailable|unknown|prepared`, 取得内容または失敗理由）は UTF-8（BOMなし）で `$resultPath` へ保存し、`& $runtimeExe bot result --catalog $catalog --execution-config $execConfig --data-root $dataRoot --bot $bot --event $eventId --result-file $resultPath` を呼ぶ。返った JSON が再び `execute` の間は `$resp`・`$opId`・`$resultPath` を更新して同じ手順で順次処理する。
 ・`stopped`: 再依頼や自動再実行をせず、失敗したバックエンドの再起動にも依存せず、次の停止報告ルールで本人へ1回報告する。
 
-未解消停止・配信失敗/不明・記憶反映失敗・CLI 自体を起動できない PC 接続/PowerShell 障害で終える場合は、まず可能であれば `& $runtimeExe bot claim --data-root $dataRoot --bot $bot --event $eventId --target report` を呼び（CLI 自体が起動不能な場合はこの呼出し不可としてそのまま進む）、`claimed` が `true` のとき（または CLI 起動不能時）だけ、本人のこのチャットへ同じ受付につき1回、予定起動日時（日本時間）、停止段階、実行先（判明時）、確認できた原因（利用上限と判定できた場合はその旨）、受付・判断・外部操作・記録反映・送達の確認状況（不明は不明）を簡潔に報告する。生ログ全文や秘密情報は転載しない。正常な取得0件、正常な見送り、または利用上限切替で解消した失敗は通知しない。
+未解消停止・配信失敗/不明・記憶反映失敗・CLI 自体を起動できない PC 接続/PowerShell 障害で終える場合は、本人のこのチャットへ同じ受付につき1回、予定起動日時（日本時間）、停止段階、実行先（判明時）、確認できた原因（利用上限と判定できた場合はその旨）、受付・判断・外部操作・記録反映・送達の確認状況（不明は不明）を簡潔に報告する。生ログ全文や秘密情報は転載しない。正常な取得0件、正常な見送り、または利用上限切替で解消した失敗は通知しない。
 <!-- BOT_SECTION_END -->

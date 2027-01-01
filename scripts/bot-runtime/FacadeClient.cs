@@ -177,8 +177,7 @@ sealed record FacadeFailure(
     int? ExitCode = null,
     string? RunId = null,
     string? EventsLogPath = null,
-    string? TextLogPath = null,
-    string? WorkState = null);
+    string? TextLogPath = null);
 
 sealed record FacadeRecovery(string Status, string? SessionId, string? BindingSource, string? Reason);
 
@@ -246,7 +245,7 @@ static class FacadeClient
                 null,
                 null,
                 null,
-                new FacadeFailure("process_start_failed", RedactShort("Failed to start Facade CLI: " + ex.Message), WorkState: "not_started"),
+                new FacadeFailure("process_start_failed", RedactShort("Failed to start Facade CLI: " + ex.Message)),
                 null,
                 "Failed to start Facade CLI.",
                 "",
@@ -263,7 +262,7 @@ static class FacadeClient
                 null,
                 null,
                 null,
-                new FacadeFailure("process_start_failed", "Facade CLI process did not start.", WorkState: "not_started"),
+                new FacadeFailure("process_start_failed", "Facade CLI process did not start."),
                 null,
                 "Facade CLI process did not start.",
                 "",
@@ -308,7 +307,7 @@ static class FacadeClient
                 null,
                 null,
                 null,
-                new FacadeFailure("output_parse_failed", RedactShort($"Facade CLI exited with code {exitCode} without JSON output."), exitCode, WorkState: null),
+                new FacadeFailure("output_parse_failed", RedactShort($"Facade CLI exited with code {exitCode} without JSON output."), exitCode),
                 null,
                 "Facade CLI returned empty stdout.",
                 stdout,
@@ -330,14 +329,14 @@ static class FacadeClient
                 null,
                 null,
                 null,
-                new FacadeFailure("output_parse_failed", RedactShort($"Facade CLI returned invalid JSON (exit {exitCode})."), exitCode, WorkState: null),
+                new FacadeFailure("output_parse_failed", RedactShort($"Facade CLI returned invalid JSON (exit {exitCode})."), exitCode),
                 null,
                 "Facade CLI returned invalid JSON.",
                 stdout,
                 stderr);
         }
 
-        var status = JsonHelp.OptionalString(root, "status") ?? "failed";
+        var status = JsonHelp.OptionalString(root, "status") ?? "unknown";
         var error = JsonHelp.OptionalString(root, "error");
         string? sessionId = null, outputText = null, runId = null, eventsPath = null, textPath = null;
         if (root["result"] is JsonObject resObj)
@@ -359,8 +358,7 @@ static class FacadeClient
                 fExit,
                 JsonHelp.OptionalString(failObj, "runId"),
                 JsonHelp.OptionalString(failObj, "eventsLogPath"),
-                JsonHelp.OptionalString(failObj, "textLogPath"),
-                JsonHelp.OptionalString(failObj, "workState"));
+                JsonHelp.OptionalString(failObj, "textLogPath"));
         }
 
         FacadeRecovery? recovery = null;

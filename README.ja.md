@@ -38,7 +38,7 @@ flowchart TB
 - **バックエンド主体の調査・判断**: 情報源・ツール・試行順は各バックエンドが選びます。カタログは起動元への代行依頼の契約であり、判断担当の手段を制限しません。
 - **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 5 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
 - **3 つの起動経路**:
-  - **直接協働経路 (`bot` / `agent` + `Render-DotDirectApply.ps1`)**: 常駐監視や Gateway に依存せず、Bot が利用可能な接続 PC 上で都度起動し、[Agent Facade CLI](https://github.com/suusanex/codex_agent_facade) を介してバックエンド CLI を呼び出す経路。宣言的能力スキーマ、優先/代替実行設定（`primary` / `secondary`）、初回未着手利用上限時の1回切替、重複防止 claim マーカー、停止時の構造化報告に対応。
+  - **直接協働経路 (`bot` / `agent` + `Render-DotDirectApply.ps1`)**: 常駐監視や Gateway に依存せず、Bot が利用可能な接続 PC 上で都度起動し、[Agent Facade CLI](https://github.com/suusanex/codex_agent_facade) を介してバックエンド CLI を呼び出す経路。宣言的能力スキーマ、優先/代替実行設定（`primary` / `secondary`）、固有操作後も含む明示的な利用上限時の1回引き継ぎ、停止時の構造化報告に対応。
   - **Outreach 経路 (`start` / `result` / `publish`)**: Grok CLI または OpenClaw Gateway を使った共通フロー。
   - **Dot ファイル交換経路 (`dot-exchange` + `Render-DotApply.ps1`)**: Business 版 Dot から接続 PC の独立ホストへ `request.json` / `result-<opId>.json` 経由で連携する常駐ホストと、設定プロンプト生成テンプレート。
 
