@@ -34,6 +34,7 @@ $rawOutput = & {
 終了コード 0 で返る JSON を `$resp = $rawOutput | ConvertFrom-Json` で読み、その `status` に従う（同じ受付の途中断絶や状態照会には `bot status` を使う）。
 ・`finished`: 終了。`outcome` が `quiet`・`uncertain` の場合は{{QUIET_LABEL}}を送らない。`delivery_status` が `confirmed`（送達確認済み）か `prepared`（準備済み・実送達未確認）かを区別する。
 ・`waiting`: 手元の実結果を回収できる場合は `bot result` に渡す。成否が不明な操作を未実行とみなさず、解消できなければ停止して本人へ報告する。
+・`judging` / `turn_committed`: `bot status` で状態を確認する。同期実行の終了が確認できず解消しない場合は、操作の成否を不明として停止・報告し、再実行しない。
 ・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、指定操作を実行する。中断後は既存の結果や記録を確認し、済んだ操作を不必要に繰り返さない。成否不明を未実行とみなさない。
 業務上の調査・既出判定・抑制判断を Bot 側でやり直したり、chat 履歴等を理由に返信操作を独断で抑止したりしない。
 {{CAPABILITY_BULLETS}}
@@ -70,6 +71,7 @@ $rawOutput = & $runtimeExe bot start --catalog $catalog --execution-config $exec
 終了コード 0 で返る JSON を `$resp = $rawOutput | ConvertFrom-Json` で読み、その `status` に従う（同じ受付の途中断絶や状態照会には `bot status` を使う）。
 ・`finished`: 終了。`outcome` が `quiet`・`uncertain` の場合は{{QUIET_LABEL}}を送らず静かに終える。`delivery_status` が `confirmed`（送達確認済み）か `prepared`（準備済み・実送達未確認）かを区別する。
 ・`waiting`: 手元の実結果を回収できる場合は `bot result` に渡す。成否が不明な操作を未実行とみなさず、解消できなければ停止して本人へ報告する。
+・`judging` / `turn_committed`: `bot status` で状態を確認する。同期実行の終了が確認できず解消しない場合は、操作の成否を不明として停止・報告し、再実行しない。
 ・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、指定操作を実行する。中断後は既存の結果や記録を確認し、済んだ操作を不必要に繰り返さない。成否不明を未実行とみなさない。
 業務上の調査・既出判定・抑制判断を Bot 側でやり直したり、chat 履歴等を理由に返信操作を独断で抑止したりしない。
 {{CAPABILITY_BULLETS}}

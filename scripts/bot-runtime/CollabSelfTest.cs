@@ -311,10 +311,18 @@ static class CollabSelfTest
         var cancelled = await Collab.RunBotAsync(flags, "start", (input, _) =>
         {
             Expect(input.Target.Agent == "codex", "must not switch on cancellation of the wait");
-            throw new OperationCanceledException();
+            return ObserveThenCancelAsync();
         }, catalog, config);
-        Expect(Str(cancelled, "status") == "stopped" && Str(cancelled["stop"] as JsonObject, "reason_code") == "cancelled",
-            "unconfirmed termination must stop the event");
+        async Task<FacadeRunOutcome> ObserveThenCancelAsync()
+        {
+            var observed = await Collab.RunBotAsync(flags, "start",
+                (_, _) => throw new InvalidOperationException("A retry must not start another agent"), catalog, config);
+            Expect(Str(observed, "status") == "judging", "a retry must not stop a live judgment");
+            throw new OperationCanceledException();
+        }
+        Expect(Str(cancelled, "status") == "stopped" && Str(cancelled["stop"] as JsonObject, "reason_code") == "cancelled"
+            && Str(cancelled["stop"]?["confirmation_status"] as JsonObject, "external_operations") == "unknown",
+            "unconfirmed termination must stop coordination without claiming external operations are known");
         var resume = await Collab.RunBotAsync(flags, "start", (_, _) => throw new InvalidOperationException("Must not start a replacement"), catalog, config);
         Expect(Str(resume, "status") == "stopped", "unconfirmed termination must stay stopped on repeated start");
 
@@ -405,7 +413,7 @@ static class CollabSelfTest
             var resFile = Path.Combine(root, evKey + ".json");
             await File.WriteAllTextAsync(resFile, receipt.ToJsonString(), Utf8);
 
-            var end = await Collab.RunBotAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+            Task<JsonObject> SubmitReceiptAsync() => Collab.RunBotAsync(new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["data-root"] = dataRoot,
                 ["bot"] = "demo",
@@ -413,6 +421,9 @@ static class CollabSelfTest
                 ["result-file"] = resFile
             }, "result", (_, _) => throw new InvalidOperationException("Must not re-invoke LLM after reply receipt"), catalog, config);
 
+            var submissions = await Task.WhenAll(Task.Run(SubmitReceiptAsync), Task.Run(SubmitReceiptAsync));
+            var end = submissions[0];
+            Expect(Str(submissions[1], "status") == expectedRespStatus, "the duplicate receipt must observe the same terminal state");
             Expect(Str(end, "status") == expectedRespStatus, $"unexpected status for {evKey}: {end.ToJsonString()}");
             Expect(Str(end, "delivery_status") == expectedDeliveryStatus, $"unexpected delivery_status for {evKey}");
             if (expectedRespStatus == "stopped")
@@ -420,8 +431,8 @@ static class CollabSelfTest
 
             var ledgerPath = Path.Combine(dataRoot, "deliveries", "demo.jsonl");
             var ledgerText = File.Exists(ledgerPath) ? await File.ReadAllTextAsync(ledgerPath, Utf8) : "";
-            Expect(ledgerText.Contains(opId, StringComparison.Ordinal) == expectLedgerEntry,
-                $"delivery ledger mismatch for {evKey}");
+            Expect(ledgerText.Split('\n').Count(line => line.Contains(opId, StringComparison.Ordinal)) == (expectLedgerEntry ? 1 : 0),
+                $"delivery ledger must record each accepted reply receipt only once for {evKey}");
         }
     }
 

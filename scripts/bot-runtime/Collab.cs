@@ -68,10 +68,7 @@ static class Collab
                     SaveStateUnderLock(eventDir, state);
                     return await RunTurnAsync(eventDir, dataRoot, eventId, bot, catalog, config, resolvedTargets, runner, state, cancellationToken);
                 }
-                if (phase == "turn_committed")
-                    return await ApplyTurnSubmissionAsync(eventDir, dataRoot, eventId, bot, catalog, config, runner, state, cancellationToken);
-                if (phase == "judging")
-                    return StopEvent(eventDir, eventId, state, "judgment", "interrupted_judgment", isUsageLimit: false, "not_applicable", "Agent turn was interrupted without committing.");
+                // A retry cannot prove that the synchronous invocation ended; observe it only.
                 return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
             }
 
@@ -124,141 +121,155 @@ static class Collab
             if (status is not ("succeeded" or "failed" or "unknown" or "unavailable" or "prepared"))
                 throw new RuntimeFailure("result", "Unknown operation status: " + status);
 
-            var recordedResults = EnsureObject(state, "recorded_results");
-            var isPreparedFollowUp = false;
-            if (recordedResults.TryGetPropertyValue(opId, out var prevHashNode) && prevHashNode is JsonValue prevVal)
+            var response = WithStateLock<JsonObject?>(eventDir, latest =>
             {
-                var prevHash = prevVal.GetValue<string>();
-                if (string.Equals(prevHash, rawHash, StringComparison.Ordinal))
-                    return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
-
-                // prepared から実送達確定（succeeded）または配信失敗/不明への明示的遷移のみ許可する。
-                var priorOp = state["operation"] as JsonObject;
-                var priorCapId = priorOp is null ? null : JsonHelp.OptionalString(priorOp, "capability_id");
-                var priorIsReply = !string.IsNullOrWhiteSpace(priorCapId) && catalog.IsReplyCapability(priorCapId);
-                if (priorIsReply
-                    && string.Equals(JsonHelp.OptionalString(state, "operation_id"), opId, StringComparison.Ordinal)
-                    && string.Equals(JsonHelp.OptionalString(state, "delivery_status"), "prepared", StringComparison.Ordinal)
-                    && status is "succeeded" or "failed" or "unknown" or "unavailable")
+                state = latest;
+                var recordedResults = EnsureObject(state, "recorded_results");
+                var isPreparedFollowUp = false;
+                if (recordedResults.TryGetPropertyValue(opId, out var prevHashNode) && prevHashNode is JsonValue prevVal)
                 {
-                    isPreparedFollowUp = true;
-                }
-                else
-                {
-                    throw new RuntimeFailure("result_conflict", $"Conflicting result resubmitted for operation_id '{opId}'.");
-                }
-            }
+                    var prevHash = prevVal.GetValue<string>();
+                    if (string.Equals(prevHash, rawHash, StringComparison.Ordinal))
+                        return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
 
-            if (!isPreparedFollowUp && (GetPhase(state) != "waiting" || !string.Equals(JsonHelp.OptionalString(state, "operation_id"), opId, StringComparison.Ordinal)))
-                throw new RuntimeFailure("unexpected_result", $"No matching pending operation for operation_id '{opId}'.");
-
-            var currentStep = state["step"]?.GetValue<int>() ?? 0;
-            var operation = state["operation"] as JsonObject
-                ?? throw new RuntimeFailure("invalid_state", "Waiting event has no operation payload.");
-            var capId = JsonHelp.RequiredString(operation, "capability_id");
-            var isReply = catalog.IsReplyCapability(capId);
-
-            if (!isReply && status == "prepared")
-                throw new RuntimeFailure("result", "Status 'prepared' is only valid for reply capabilities.");
-
-            var deliveryRef = JsonHelp.OptionalString(receipt, "delivery_reference");
-            if (isReply && status == "succeeded" && string.IsNullOrWhiteSpace(deliveryRef))
-                throw new RuntimeFailure("result", "Reply status 'succeeded' requires a non-empty delivery_reference.");
-
-            var resultFileName = isPreparedFollowUp ? $"result-{currentStep}-delivery.json" : $"result-{currentStep}.json";
-            await File.WriteAllTextAsync(Path.Combine(eventDir, "results", resultFileName), JsonHelp.Write(receipt), Utf8NoBom, cancellationToken);
-            if (isPreparedFollowUp)
-            {
-                var history = EnsureArray(state, "recorded_result_history");
-                history.Add((JsonNode)new JsonObject
-                {
-                    ["operation_id"] = opId,
-                    ["previous_hash"] = recordedResults[opId]?.DeepClone(),
-                    ["next_hash"] = rawHash,
-                    ["previous_delivery_status"] = "prepared",
-                    ["next_status"] = status
-                });
-            }
-            recordedResults[opId] = rawHash;
-
-            var effects = EnsureArray(state, "effects");
-            ExternalEffects.RecordReceipt(effects, operation, receipt, currentStep, catalog, resultFileName);
-
-            var batchResultFiles = EnsureArray(state, "last_batch_result_files");
-            batchResultFiles.Add((JsonNode)JsonValue.Create(Path.Combine(eventDir, "results", resultFileName))!);
-
-            if (isReply)
-            {
-                state["pending_operations"] = new JsonArray();
-                if (status == "succeeded")
-                {
-                    state["delivery_status"] = "confirmed";
-                    state["delivery_reference"] = deliveryRef;
-                    AppendDeliveryLedger(dataRoot, bot.BotId, eventId, opId, operation, "confirmed", deliveryRef);
-                    if (string.Equals(JsonHelp.OptionalString(state, "record_sync_status"), "failed", StringComparison.Ordinal))
+                    // prepared から実送達確定（succeeded）または配信失敗/不明への明示的遷移のみ許可する。
+                    var priorOp = state["operation"] as JsonObject;
+                    var priorCapId = priorOp is null ? null : JsonHelp.OptionalString(priorOp, "capability_id");
+                    var priorIsReply = !string.IsNullOrWhiteSpace(priorCapId) && catalog.IsReplyCapability(priorCapId);
+                    if (priorIsReply
+                        && string.Equals(JsonHelp.OptionalString(state, "operation_id"), opId, StringComparison.Ordinal)
+                        && string.Equals(JsonHelp.OptionalString(state, "delivery_status"), "prepared", StringComparison.Ordinal)
+                        && status is "succeeded" or "failed" or "unknown" or "unavailable")
                     {
-                        AppendPendingRecord(dataRoot, bot.BotId, eventId, state);
-                        return StopEvent(eventDir, eventId, state, "record_sync", "record_sync_failed", isUsageLimit: false,
-                            "not_applicable", JsonHelp.OptionalString(state, "record_sync_note") ?? "Record sync failed before completion.",
-                            outcome: "notify");
+                        isPreparedFollowUp = true;
                     }
-                    state["outcome"] = "notify";
-                    state["phase"] = "finished";
-                    SaveStateUnderLock(eventDir, state);
-                    return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
-                }
-
-                if (status == "prepared")
-                {
-                    state["delivery_status"] = "prepared";
-                    AppendDeliveryLedger(dataRoot, bot.BotId, eventId, opId, operation, "prepared", null);
-                    if (string.Equals(JsonHelp.OptionalString(state, "record_sync_status"), "failed", StringComparison.Ordinal))
+                    else
                     {
-                        AppendPendingRecord(dataRoot, bot.BotId, eventId, state);
-                        return StopEvent(eventDir, eventId, state, "record_sync", "record_sync_failed", isUsageLimit: false,
-                            "not_applicable", JsonHelp.OptionalString(state, "record_sync_note") ?? "Record sync failed before completion.",
-                            outcome: "notify");
+                        throw new RuntimeFailure("result_conflict", $"Conflicting result resubmitted for operation_id '{opId}'.");
                     }
-                    state["outcome"] = "notify";
-                    state["phase"] = "finished";
-                    SaveStateUnderLock(eventDir, state);
-                    return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
                 }
 
-                // failed / unavailable / unknown は通知済み台帳へ書かず、再送も再推論もせず停止報告する。
-                state["delivery_status"] = status;
-                state["outcome"] = "notify";
-                if (string.Equals(JsonHelp.OptionalString(state, "record_sync_status"), "failed", StringComparison.Ordinal))
-                    AppendPendingRecord(dataRoot, bot.BotId, eventId, state);
-                return StopEvent(eventDir, eventId, state, "delivery", "delivery_" + status, isUsageLimit: false,
-                    "not_applicable", $"Reply delivery ended with status '{status}'. Do not resend automatically.",
-                    outcome: "notify");
-            }
+                if (!isPreparedFollowUp && (GetPhase(state) != "waiting" || !string.Equals(JsonHelp.OptionalString(state, "operation_id"), opId, StringComparison.Ordinal)))
+                    throw new RuntimeFailure("unexpected_result", $"No matching pending operation for operation_id '{opId}'.");
 
-            // 非 Reply 操作の完了: キューに残りがあれば LLM を起動せず次の execute を払い出す。
-            var pending = EnsureArray(state, "pending_operations");
-            if (pending.Count > 0)
-            {
-                var nextEntry = JsonHelp.CloneObject((JsonObject)pending[0]!);
-                pending.RemoveAt(0);
-                var nextStep = nextEntry["step"]!.GetValue<int>();
-                var nextOpId = JsonHelp.RequiredString(nextEntry, "operation_id");
-                var nextOp = JsonHelp.RequiredObject(nextEntry, "operation");
-                state["step"] = nextStep;
-                state["operation_id"] = nextOpId;
-                state["operation"] = nextOp.DeepClone();
-                state["phase"] = "waiting";
-                SaveStateUnderLock(eventDir, state);
-                return BuildExecuteResponse(eventId, state);
-            }
+                var currentStep = state["step"]?.GetValue<int>() ?? 0;
+                var operation = state["operation"] as JsonObject
+                    ?? throw new RuntimeFailure("invalid_state", "Waiting event has no operation payload.");
+                var capId = JsonHelp.RequiredString(operation, "capability_id");
+                var isReply = catalog.IsReplyCapability(capId);
 
-            // 引き継ぎ先のセッションを再開できない場合、結果を保存して停止する。
-            if (JsonHelp.OptionalString(state, "selected_role") == "secondary"
-                && string.IsNullOrWhiteSpace(JsonHelp.OptionalString(state, "session_id")))
-                return StopEvent(eventDir, eventId, state, "judgment", "session_unconfirmed", isUsageLimit: false,
-                    "not_applicable", "The secondary session ID is unavailable; do not start a new session.");
+                if (!isReply && status == "prepared")
+                    throw new RuntimeFailure("result", "Status 'prepared' is only valid for reply capabilities.");
 
-            // バッチ内の全操作が消化されたため、同一ターゲット・同一セッション・同一ワークスペースで継続ターンを起動する。
+                var deliveryRef = JsonHelp.OptionalString(receipt, "delivery_reference");
+                if (isReply && status == "succeeded" && string.IsNullOrWhiteSpace(deliveryRef))
+                    throw new RuntimeFailure("result", "Reply status 'succeeded' requires a non-empty delivery_reference.");
+
+                var resultFileName = isPreparedFollowUp ? $"result-{currentStep}-delivery.json" : $"result-{currentStep}.json";
+                File.WriteAllText(Path.Combine(eventDir, "results", resultFileName), JsonHelp.Write(receipt), Utf8NoBom);
+                if (isPreparedFollowUp)
+                {
+                    var history = EnsureArray(state, "recorded_result_history");
+                    history.Add((JsonNode)new JsonObject
+                    {
+                        ["operation_id"] = opId,
+                        ["previous_hash"] = recordedResults[opId]?.DeepClone(),
+                        ["next_hash"] = rawHash,
+                        ["previous_delivery_status"] = "prepared",
+                        ["next_status"] = status
+                    });
+                }
+                recordedResults[opId] = rawHash;
+
+                var effects = EnsureArray(state, "effects");
+                ExternalEffects.RecordReceipt(effects, operation, receipt, currentStep, catalog, resultFileName);
+
+                var batchResultFiles = EnsureArray(state, "last_batch_result_files");
+                batchResultFiles.Add((JsonNode)JsonValue.Create(Path.Combine(eventDir, "results", resultFileName))!);
+
+                if (isReply)
+                {
+                    state["pending_operations"] = new JsonArray();
+                    if (status == "succeeded")
+                    {
+                        state["delivery_status"] = "confirmed";
+                        state["delivery_reference"] = deliveryRef;
+                        AppendDeliveryLedger(dataRoot, bot.BotId, eventId, opId, operation, "confirmed", deliveryRef);
+                        if (string.Equals(JsonHelp.OptionalString(state, "record_sync_status"), "failed", StringComparison.Ordinal))
+                        {
+                            AppendPendingRecord(dataRoot, bot.BotId, eventId, state);
+                            return StopEvent(eventDir, eventId, state, "record_sync", "record_sync_failed", isUsageLimit: false,
+                                "not_applicable", JsonHelp.OptionalString(state, "record_sync_note") ?? "Record sync failed before completion.",
+                                outcome: "notify");
+                        }
+                        state["outcome"] = "notify";
+                        state["phase"] = "finished";
+                        SaveState(eventDir, state);
+                        return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
+                    }
+
+                    if (status == "prepared")
+                    {
+                        state["delivery_status"] = "prepared";
+                        AppendDeliveryLedger(dataRoot, bot.BotId, eventId, opId, operation, "prepared", null);
+                        if (string.Equals(JsonHelp.OptionalString(state, "record_sync_status"), "failed", StringComparison.Ordinal))
+                        {
+                            AppendPendingRecord(dataRoot, bot.BotId, eventId, state);
+                            return StopEvent(eventDir, eventId, state, "record_sync", "record_sync_failed", isUsageLimit: false,
+                                "not_applicable", JsonHelp.OptionalString(state, "record_sync_note") ?? "Record sync failed before completion.",
+                                outcome: "notify");
+                        }
+                        state["outcome"] = "notify";
+                        state["phase"] = "finished";
+                        SaveState(eventDir, state);
+                        return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
+                    }
+
+                    // failed / unavailable / unknown は通知済み台帳へ書かず、再送も再推論もせず停止報告する。
+                    state["delivery_status"] = status;
+                    state["outcome"] = "notify";
+                    if (string.Equals(JsonHelp.OptionalString(state, "record_sync_status"), "failed", StringComparison.Ordinal))
+                        AppendPendingRecord(dataRoot, bot.BotId, eventId, state);
+                    return StopEvent(eventDir, eventId, state, "delivery", "delivery_" + status, isUsageLimit: false,
+                        "not_applicable", $"Reply delivery ended with status '{status}'. Do not resend automatically.",
+                        outcome: "notify");
+                }
+
+                // 非 Reply 操作の完了: キューに残りがあれば LLM を起動せず次の execute を払い出す。
+                var pending = EnsureArray(state, "pending_operations");
+                if (pending.Count > 0)
+                {
+                    var nextEntry = JsonHelp.CloneObject((JsonObject)pending[0]!);
+                    pending.RemoveAt(0);
+                    var nextStep = nextEntry["step"]!.GetValue<int>();
+                    var nextOpId = JsonHelp.RequiredString(nextEntry, "operation_id");
+                    var nextOp = JsonHelp.RequiredObject(nextEntry, "operation");
+                    state["step"] = nextStep;
+                    state["operation_id"] = nextOpId;
+                    state["operation"] = nextOp.DeepClone();
+                    state["phase"] = "waiting";
+                    SaveState(eventDir, state);
+                    return BuildExecuteResponse(eventId, state);
+                }
+
+                // Do not pass an existing session to a different backend after a config edit.
+                if (!JsonNode.DeepEquals(state["configured_execution"], resolvedTargets.ToJson()))
+                    return StopEvent(eventDir, eventId, state, "judgment", "execution_config_changed", isUsageLimit: false,
+                        "not_applicable", "Agent targets changed during this event; do not resume it with different targets.");
+
+                // 引き継ぎ先のセッションを再開できない場合、結果を保存して停止する。
+                if (JsonHelp.OptionalString(state, "selected_role") == "secondary"
+                    && string.IsNullOrWhiteSpace(JsonHelp.OptionalString(state, "session_id")))
+                    return StopEvent(eventDir, eventId, state, "judgment", "session_unconfirmed", isUsageLimit: false,
+                        "not_applicable", "The secondary session ID is unavailable; do not start a new session.");
+
+                state["phase"] = "judging";
+                SaveState(eventDir, state);
+                return null;
+            });
+            if (response is not null) return response;
+
+            // Only the caller that records the final receipt starts the continuation.
             return await RunTurnAsync(eventDir, dataRoot, eventId, bot, catalog, config, resolvedTargets, runner, state, cancellationToken);
         }
 
@@ -486,59 +497,59 @@ static class Collab
             if (!string.IsNullOrWhiteSpace(target.ReasoningEffort)) attemptObj["reasoning_effort"] = target.ReasoningEffort;
             if (target.Fast.HasValue) attemptObj["fast"] = target.Fast.Value;
 
-            var committed = WithStateLock(eventDir, latest =>
+            var response = WithStateLock<JsonObject?>(eventDir, latest =>
             {
                 state = latest;
                 EnsureArray(state, "attempts").Add((JsonNode)attemptObj);
                 var observedSession = outcome.SessionId ?? outcome.Recovery?.SessionId;
                 if (!string.IsNullOrWhiteSpace(observedSession))
                     state["session_id"] = observedSession;
-                var isCommitted = state["turn_committed"]?.GetValue<bool>() == true;
+                var committed = state["turn_committed"]?.GetValue<bool>() == true;
                 state.Remove("turn_token");
                 state["turn_committed"] = false;
-                SaveState(eventDir, state);
-                return isCommitted;
-            });
 
-            // 最優先: 確定済み判断があれば CLI 異常終了やタイムアウトでも確定結果を採用する。
-            if (committed)
-                return await ApplyTurnSubmissionAsync(eventDir, dataRoot, eventId, bot, catalog, config, runner, state, cancellationToken);
+                // Commit, stop, or select fallback under the same lock as agent commands.
+                if (committed)
+                    return ApplyTurnSubmission(eventDir, dataRoot, eventId, bot, state);
 
-            if (outcome.Status == "completed")
-            {
-                return StopEvent(eventDir, eventId, state, "judgment", "decision_missing", isUsageLimit: false,
-                    "not_applicable", "Agent exited cleanly without committing via agent request-operations or agent complete.");
-            }
-
-            var isUsageLimit = outcome.Status == "failed" && outcome.Failure?.Kind == "usage_limit";
-            var fallbackDecision = EvaluateFallbackDecision(role, resolvedTargets.Secondary is not null, outcome);
-
-            if (fallbackDecision == "switched")
-            {
-                // セカンダリへ1回だけ切り替え、以降の継続ターンでも固定する。
-                role = "secondary";
-                target = resolvedTargets.Secondary!;
-                sessionId = null;
-                handoff = true;
-                state["selected_role"] = role;
-                state["selected_target"] = target.ToJson();
-                state.Remove("session_id");
-                state["fallback"] = new JsonObject
+                if (outcome.Status == "completed")
                 {
-                    ["switched"] = true,
-                    ["reason"] = "primary_usage_limit",
-                    ["from"] = resolvedTargets.Primary.ToJson(),
-                    ["to"] = target.ToJson()
-                };
-                SaveStateUnderLock(eventDir, state);
-                continue;
-            }
+                    return StopEvent(eventDir, eventId, state, "judgment", "decision_missing", isUsageLimit: false,
+                        "not_applicable", "Agent exited cleanly without committing via agent request-operations or agent complete.");
+                }
 
-            var reasonCode = isUsageLimit
-                ? "usage_limit"
-                : outcome.Failure?.Kind ?? (outcome.Status == "timed_out" ? "timeout" : outcome.Status == "cancelled" ? "cancelled" : "agent_failed");
-            var cause = outcome.Failure?.Summary ?? outcome.Error ?? $"Agent stopped with status '{outcome.Status}'.";
-            return StopEvent(eventDir, eventId, state, "judgment", reasonCode, isUsageLimit, fallbackDecision, cause);
+                var isUsageLimit = outcome.Status == "failed" && outcome.Failure?.Kind == "usage_limit";
+                var fallbackDecision = EvaluateFallbackDecision(role, resolvedTargets.Secondary is not null, outcome);
+
+                if (fallbackDecision == "switched")
+                {
+                    // セカンダリへ1回だけ切り替え、以降の継続ターンでも固定する。
+                    role = "secondary";
+                    target = resolvedTargets.Secondary!;
+                    sessionId = null;
+                    handoff = true;
+                    state["selected_role"] = role;
+                    state["selected_target"] = target.ToJson();
+                    state.Remove("session_id");
+                    state["fallback"] = new JsonObject
+                    {
+                        ["switched"] = true,
+                        ["reason"] = "primary_usage_limit",
+                        ["from"] = resolvedTargets.Primary.ToJson(),
+                        ["to"] = target.ToJson()
+                    };
+                    SaveState(eventDir, state);
+                    return null;
+                }
+
+                if (outcome.Status == "cancelled") state["termination_unconfirmed"] = true;
+                var reasonCode = isUsageLimit
+                    ? "usage_limit"
+                    : outcome.Failure?.Kind ?? (outcome.Status == "timed_out" ? "timeout" : outcome.Status == "cancelled" ? "cancelled" : "agent_failed");
+                var cause = outcome.Failure?.Summary ?? outcome.Error ?? $"Agent stopped with status '{outcome.Status}'.";
+                return StopEvent(eventDir, eventId, state, "judgment", reasonCode, isUsageLimit, fallbackDecision, cause);
+            });
+            if (response is not null) return response;
         }
     }
 
@@ -549,16 +560,8 @@ static class Collab
         return hasSecondary ? "switched" : "no_secondary_configured";
     }
 
-    private static async Task<JsonObject> ApplyTurnSubmissionAsync(
-        string eventDir,
-        string dataRoot,
-        string eventId,
-        BotDefinition bot,
-        BotCatalog catalog,
-        ExecutionConfig config,
-        Func<FacadeRunInput, CancellationToken, Task<FacadeRunOutcome>> runner,
-        JsonObject state,
-        CancellationToken cancellationToken)
+    private static JsonObject ApplyTurnSubmission(
+        string eventDir, string dataRoot, string eventId, BotDefinition bot, JsonObject state)
     {
         var submission = state["turn_submission"] as JsonObject
             ?? throw new RuntimeFailure("invalid_state", "Turn committed without submission payload.");
@@ -589,7 +592,7 @@ static class Collab
             }
 
             state["phase"] = "finished";
-            SaveStateUnderLock(eventDir, state);
+            SaveState(eventDir, state);
             return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
         }
 
@@ -616,7 +619,7 @@ static class Collab
         }).ToArray());
         state.Remove("turn_submission");
         state["phase"] = "waiting";
-        SaveStateUnderLock(eventDir, state);
+        SaveState(eventDir, state);
         return BuildExecuteResponse(eventId, state);
     }
 
@@ -862,7 +865,7 @@ static class Collab
             ["stopped_at_utc"] = DateTimeOffset.UtcNow.ToString("O")
         };
         state["phase"] = "stopped";
-        SaveStateUnderLock(eventDir, state);
+        SaveState(eventDir, state);
         return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
     }
 
@@ -870,7 +873,9 @@ static class Collab
     {
         var effects = state["effects"] as JsonArray ?? new JsonArray();
         string externalOpsStatus;
-        if (effects.Count == 0)
+        if (state["termination_unconfirmed"]?.GetValue<bool>() == true)
+            externalOpsStatus = "unknown";
+        else if (effects.Count == 0)
             externalOpsStatus = "none";
         else if (effects.OfType<JsonObject>().Any(e => JsonHelp.OptionalString(e, "status") == "unknown"))
             externalOpsStatus = "unknown";
@@ -1017,12 +1022,23 @@ static class Collab
     private static T WithStateLock<T>(string eventDir, Func<JsonObject, T> action)
     {
         Directory.CreateDirectory(eventDir);
-        // Multiple agent CLI invocations can record effects concurrently; serialize state updates,
-        // not agent execution. The driver uses the same short lock for its state writes.
-        using var guard = new ExclusiveLock(Path.Combine(eventDir, "state.lock"));
+        // Agent commands and receipt submissions share this short lock; Facade never runs inside it.
+        using var guard = AcquireStateLock(Path.Combine(eventDir, "state.lock"));
         var statePath = Path.Combine(eventDir, "state.json");
         var state = File.Exists(statePath) ? JsonHelp.ParseObject(File.ReadAllText(statePath, Utf8NoBom)) : new JsonObject();
         return action(state);
+    }
+
+    private static ExclusiveLock AcquireStateLock(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return new ExclusiveLock(path); }
+            catch (RuntimeFailure ex) when (ex.Code == "lock_held" && attempt < 10)
+            {
+                Thread.Sleep(20);
+            }
+        }
     }
 
     private static JsonObject LoadStateUnderLock(string eventDir) => WithStateLock(eventDir, state => state);

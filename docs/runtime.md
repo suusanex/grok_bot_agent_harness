@@ -67,7 +67,7 @@ Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の
 常駐監視・HTTP サーバー・OpenClaw Gateway に依存せず、Bot が利用可能な接続 PC 上で都度起動する経路です。既存の `Outreach`・`dot-exchange`・`Host` はそのまま維持されます。
 
 - **Bot 向け呼び口（`Run-BotRuntime bot`）**:
-  - `bot start`: `--execution-config` と `--catalog` から対象 Bot の `primary` / `secondary` 設定を解決し、受付ID（`event-<sha256>`）の作業領域を準備して Agent Facade CLI を同期起動します。同じ受付では保存済み状態を使い、保留中の操作は `waiting`（操作IDと要求）を返し、新規実行として再払い出ししません。未確定 `judging` の中断時は再起動せず `stopped`（`interrupted_judgment`）を返します。
+  - `bot start`: `--execution-config` と `--catalog` から対象 Bot の `primary` / `secondary` 設定を解決し、受付ID（`event-<sha256>`）の作業領域を準備して Agent Facade CLI を同期起動します。同じ受付では保存済み状態を使い、保留中の操作は `waiting`（操作IDと要求）を返し、新規実行として再払い出ししません。`judging` / `turn_committed` の再受付は保存済み状態の照会にとどまり、実行終了を推定して停止や再起動をしません。同期実行の待機が取り消された場合は終了未確認として停止し、外部操作も不明と報告します。
   - `bot status`: 再起動や状態変更を行わず、保存済み状態を返します。受付・セッション・操作IDは記録と結果の対応付けに使い、実行権として使いません。
   - `bot result`: 対応する `operation_id` の実結果を保存します。受理済みの同一結果の再提出には保存済み状態を返し、受理済み結果との矛盾は `result_conflict` とします（`prepared` から実送達の確認・失敗・不明への更新を除く）。この確認は結果の取り違えを防ぐためで、外部操作を一度きりに制限するものではありません。`Reply` 能力の結果では、`succeeded`（`delivery_reference` 必須）は `deliveries/<botId>.jsonl` に `confirmed`、`prepared` は未確認（`prepared`）として記録して再推論せず終了し、`failed` / `unavailable` / `unknown` は通知済み台帳へ書かず再送もせず `stopped`（`stage: "delivery"`）として返します。非 `Reply` のバッチ残りがある間は LLM を再起動せず次の `execute` を返し、消化後に現在の `selected_target`・`session_id`・`workspace` で継続します。
 - **Agent 向け呼び口（`Run-BotRuntime agent`）**:
