@@ -1,0 +1,19 @@
+{
+  "facade_cli": "C:\\Tools\\CodexAgentFacade\\CodexAgentFacadeCli.exe",
+  "timeout_seconds": 600,
+  "repository_path": "C:\\BotWork\\sample-repo",
+  "branch": "main",
+  "default": {
+    "primary": {
+      "agent": "codex",
+      "model": null,
+      "reasoning_effort": null
+    },
+    "secondary": {
+      "agent": "github-copilot",
+      "model": null,
+      "reasoning_effort": null
+    }
+  },
+  "bots": {}
+}

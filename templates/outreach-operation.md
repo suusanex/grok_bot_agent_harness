@@ -42,6 +42,10 @@ Grok Bot のチャットと定期 Routine は、同じ C# エントリポイン�
 - **バックエンド選択 (`--backend openclaw`)**: OpenClaw Gateway を使う場合は `start` に `--backend openclaw`（および任意で `--openclaw-agent <id>`、検証時の時間上限制御に `--timeout-seconds N`）を指定する。Bot 別設定は `DATA/openclaw-models.json`（`{"<bot-id>":"<model-id>"}` または `{"default_agent":"...", "bots":{"<bot-id>":{"agent":"...","model":"..."}}}`）で指定できる。Direct Grok CLI の評価予算制限には `--max-turns N` を使う。
 - **イベント単位の継続セッションと判断確定**: OpenClaw Gateway / Grok CLI は対象受付専用のローカル Git worktree（`DATA/events/<eventId>/agent/workspace`）上で `role.md` や記憶を直接参照・更新し、1イベントにつき同一セッション（`gateway_session_key` / `grok_session_id`）を保ったまま Runtime CLI（`record-effect` / `request-operations` / `complete`）で各ターンを確定する。途中で中断された未確定の `judging` 状態は `interrupted_judgment` として報告される（`turn_committed` 済みの場合は `start` で公開から再開できる）。
 
+## 接続 PC 直接協働経路 (`bot` / `agent` + Agent Facade CLI)
+
+常駐監視・OpenClaw Gateway に依存せず接続 PC 上で都度起動する場合は、`Run-BotRuntime bot start|status|claim|result` と `Run-BotRuntime agent record-effect|request-operations|complete` を使用する。Dot 側指示は [dot-direct-apply-in-chat.md](dot-direct-apply-in-chat.md) と [Render-DotDirectApply.ps1](../scripts/Render-DotDirectApply.ps1) にパラメータ JSON を与えて生成する。
+
 ## Business 版 Dot ファイル交換経路 (`dot-exchange`)
 
 接続 PC 上のサンドボックスから GitHub への直接通信を前提にしない場合は、独立ホスト側で `dot-exchange`（`--mode watch`）を常駐させ、Dot 側指示は [dot-apply-in-chat.md](dot-apply-in-chat.md) と [Render-DotApply.ps1](../scripts/Render-DotApply.ps1) にパラメータ JSON を与えて生成する。

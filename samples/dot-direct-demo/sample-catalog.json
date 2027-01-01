@@ -1,0 +1,32 @@
+{
+  "capabilities": [
+    {
+      "capability_id": "notion-fetch",
+      "effect": "read",
+      "description": "Read a specified section of a target Notion page via the caller Bot.",
+      "required_arguments": ["target"]
+    },
+    {
+      "capability_id": "native-reply",
+      "effect": "reply",
+      "description": "Deliver a finalized message to the user via the caller Bot.",
+      "required_arguments": ["body"]
+    }
+  ],
+  "resources": [
+    {
+      "resource_id": "sample-state",
+      "path": "bots/sample-task-advisor/state.md",
+      "writers": ["sample-task-advisor"]
+    }
+  ],
+  "bots": [
+    {
+      "bot_id": "sample-task-advisor",
+      "outreach": true,
+      "allow_dot_exchange": false,
+      "resources": ["sample-state"],
+      "capabilities": ["notion-fetch", "native-reply"]
+    }
+  ]
+}

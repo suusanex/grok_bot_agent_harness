@@ -12,7 +12,7 @@
 
 ### スキーマ
 
-利用可能な能力は共通 Runtime 固定の組み込み 5 能力（`notion-fetch`、`x-fetch`、`notion-question`、`notion-append`、`native-reply`）のみです。カタログのトップレベルに独自の `capabilities` 配列を定義することはできません。
+利用可能な能力は、カタログのトップレベル `capabilities` 配列で宣言できます（省略時は後方互換のため組み込み 5 能力を既定として使います）。各要素は `capability_id`・`effect`（`read` / `write` / `reply`）・`description` を必須とし、任意で `required_arguments`・`allowed_arguments`・`enum_arguments`・`conditional_required_arguments`・`allowed_triggers`・`dedup_arguments` を指定できます。
 
 ```json
 {
@@ -62,6 +62,26 @@ Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の
 
 ## 実行入口と状態遷移
 
+### 0. 直接協働経路（`bot` / `agent` + Agent Facade CLI）
+
+常駐監視・HTTP サーバー・OpenClaw Gateway に依存せず、Bot が利用可能な接続 PC 上で都度起動する経路です。既存の `Outreach`・`dot-exchange`・`Host` はそのまま維持されます。
+
+- **Bot 向け呼び口（`Run-BotRuntime bot`）**:
+  - `bot start`: `--execution-config` と `--catalog` から対象 Bot の `primary` / `secondary` 設定を解決し、受付ID（`event-<sha256>`）の作業領域を準備して Agent Facade CLI を同期起動します。同一受付の再開時、`waiting` かつ操作 `claim` 既存なら再発行せず `waiting` を返し、未確定 `judging` 残存時は `stopped`（`interrupted_judgment`）を返します。
+  - `bot status`: 再起動や状態変更を行わず、保存済み状態と `claim` 状態を返します。
+  - `bot claim`: `--target operation|delivery|report`（`operation` / `delivery` は `--operation-id` 必須）に対して `FileMode.CreateNew` で原子マーカーを作成し、初回のみ `claimed: true` を返します（二重実行・`prepared` 二重投稿・停止報告の二重送信を防止）。
+  - `bot result`: 既処理 `operation_id` の同一結果再提出は冪等に現在状態を返します（不一致は `result_conflict`）。`Reply` 能力の結果では、`succeeded`（`delivery_reference` 必須）は `deliveries/<botId>.jsonl` に `confirmed`、`prepared` は未確認（`prepared`）として記録して再推論せず終了し、`failed` / `unavailable` / `unknown` は通知済み台帳へ書かず再送もせず `stopped`（`stage: "delivery"`）として返します。非 `Reply` のバッチ残りがある間は LLM を再起動せず次の `execute` を返し、消化後に同一 `selected_target`・`session_id`・`workspace` で継続します。
+- **Agent 向け呼び口（`Run-BotRuntime agent`）**:
+  - `agent record-effect`: 直接外部書込みの実結果を単一 `effects` 台帳へ記録します（Bot 代行結果と共通の重複抑止）。
+  - `agent request-operations`: 宣言的能力・トリガー・引数・`Reply` 単独制約・重複検査を行い、`--record-status`（`synced` / `failed` / `not_applicable`）とともに確定します。Git の `push` 成功は操作引渡しの前提にしません。
+  - `agent complete`: `quiet` / `uncertain` / `updated` と理由・`--record-status` で確定します。
+- **実行先切替と確定優先・停止報告**:
+  - Facade CLI 終了後、最優先で `turn_committed` を確認します。確定済みであれば CLI 異常終了・タイムアウトでも確定判断を採用します。
+  - `turn_committed == false` での失敗時、①`turn == 1`、②`primary` 実行中かつ `secondary` 設定済み、③`turn_committed == false`、④`effects` 0件、⑤`workspace` 無変更、⑥Facade 応答が `status == "failed"` かつ `failure.kind == "usage_limit"` かつ `failure.workState == "not_started"` の全6条件を満たす場合のみ `secondary` へ1回切り替え、以後の同イベント継続ターンで固定します。次の独立イベントは再び `primary` から開始します。
+  - 最終完了時点（`complete` または最終 `Reply` 受領時）で `record_sync == "failed"` が未解消の場合は、確定済み判断・送達状態を保持しつつ `pending-records/<botId>.jsonl` へ記録し、`stopped`（`stage: "record_sync"`, `reason_code: "record_sync_failed"`）として返します（正常な見送り `quiet` に見せません）。
+  - すべての応答に `execution`（`configured`, `selected`, `session_id`, `attempts`, `fallback`）を含め、`stopped` 応答には `stop`（`stage`, `reason_code`, `is_usage_limit`, `fallback_decision`, `selected_target`, 秘密除去済み短文 `cause`, `confirmation_status`）を含めます。
+- **Git の分担**: `repository_path` 指定時は初回のみ `git worktree add --detach` で作業領域を作成します。Harness 自身は `git fetch` / `push`・差分審査・行マージを行わず、最新化・競合解決・commit・push と反映確認はエージェントが担当します。
+
 ### 1. Outreach 経路（`start` / `result` / `publish` とターン確定 CLI）
 
 1 イベントキーごとに決定的なイベント ID（`event-<sha256>`）を割り当て、`DATA/events/<eventId>/` で外側の `driver.lock` と短い `state.lock` を用いて排他制御・段階管理・Git 公開を行います。
@@ -106,4 +126,6 @@ Business 版 Dot 等から接続 PC サンドボックス経由で共有ディ�
 
 ```powershell
 dotnet publish scripts/Run-BotRuntime.cs -p:PublishAot=false --no-self-contained -o scripts/bin/dot-runtime
+# .NET 未導入の接続 PC 向け自己完結発行
+dotnet publish scripts/Run-BotRuntime.cs -c Release -r win-x64 --self-contained true -p:PublishAot=false -o scripts/bin/direct-runtime
 ```

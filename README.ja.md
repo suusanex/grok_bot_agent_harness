@@ -37,7 +37,8 @@ flowchart TB
 - **Git バックエンドによる状態・記憶の保全**: 受付原文・判断出力・記憶ファイル差分・操作結果・配信記録を Git コミットとして追跡し、競合検出（`premise_changed`）と冪等な再公開（`publish` / `recover-publication`）を行います。
 - **バックエンド主体の調査・判断**: 情報源・ツール・試行順は各バックエンドが選びます。カタログは起動元への代行依頼の契約であり、判断担当の手段を制限しません。
 - **外部カタログ (`bots/catalog.json`) による分離**: 組み込み 5 能力の中から Bot ごとに許可する能力・記憶資源・参照ファイル・能力説明の上書きを宣言でき、共通 Runtime のコードを変更せずに個人運用の Bot を構成できます。
-- **2 つの起動経路**:
+- **3 つの起動経路**:
+  - **直接協働経路 (`bot` / `agent` + `Render-DotDirectApply.ps1`)**: 常駐監視や Gateway に依存せず、Bot が利用可能な接続 PC 上で都度起動し、[Agent Facade CLI](https://github.com/suusanex/codex_agent_facade) を介してバックエンド CLI を呼び出す経路。宣言的能力スキーマ、優先/代替実行設定（`primary` / `secondary`）、初回未着手利用上限時の1回切替、重複防止 claim マーカー、停止時の構造化報告に対応。
   - **Outreach 経路 (`start` / `result` / `publish`)**: Grok CLI または OpenClaw Gateway を使った共通フロー。
   - **Dot ファイル交換経路 (`dot-exchange` + `Render-DotApply.ps1`)**: Business 版 Dot から接続 PC の独立ホストへ `request.json` / `result-<opId>.json` 経由で連携する常駐ホストと、設定プロンプト生成テンプレート。
 
@@ -67,6 +68,7 @@ pwsh -File scripts/Render-DotApply.ps1 -ParametersPath samples/dot-exchange-demo
 dotnet run --file scripts/Run-BotRuntime.cs -- --self-test
 dotnet run --file scripts/Run-BotRuntime.cs -- --outreach-self-test
 dotnet run --file scripts/Run-BotRuntime.cs -- --dot-exchange-self-test
+dotnet run --file scripts/Run-BotRuntime.cs -- --collab-self-test
 ```
 
 ## 利用側リポジトリへの組み込み（Git submodule）
@@ -86,8 +88,10 @@ git submodule add https://github.com/suusanex/grok_bot_agent_harness.git harness
 
 ```powershell
 dotnet publish harness/scripts/Run-BotRuntime.cs -p:PublishAot=false --no-self-contained -o scripts/bin/dot-runtime
+dotnet publish harness/scripts/Run-BotRuntime.cs -c Release -r win-x64 --self-contained true -p:PublishAot=false -o scripts/bin/direct-runtime
 dotnet publish harness/scripts/Run-BotRuntimeTray.cs -o scripts/bin/dot-runtime-tray
 pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange-params.json
+pwsh -File harness/scripts/Render-DotDirectApply.ps1 -ParametersPath bots/dot-direct-params.json
 ```
 
 Windows のユーザーセッションでコンソールウィンドウを出さずに `dot-exchange` をタスクトレイ常駐させる場合（Windows 10/11 と Windows App Runtime 2.x が必要）は次のように起動します。

@@ -12,6 +12,9 @@
 #:include bot-runtime/AgentAdapter.cs
 #:include bot-runtime/Outreach.cs
 #:include bot-runtime/DotExchange.cs
+#:include bot-runtime/FacadeClient.cs
+#:include bot-runtime/Collab.cs
+#:include bot-runtime/CollabSelfTest.cs
 #:include bot-runtime/SelfTest.cs
 
 // 共通Runtime。判断そのものは行わず、保全・検査・公開・次の一手だけを返す。
@@ -30,6 +33,12 @@ static class BotRuntimeEntry
             {
                 await DotExchange.SelfTestAsync();
                 Console.WriteLine("DOT_EXCHANGE_SELF_TEST_OK");
+                return 0;
+            }
+            if (args is ["--collab-self-test"])
+            {
+                await CollabSelfTest.RunAsync();
+                Console.WriteLine("COLLAB_SELF_TEST_OK");
                 return 0;
             }
             if (args is ["--outreach-self-test"])
@@ -56,6 +65,18 @@ static class BotRuntimeEntry
 
             if (args.Length == 0) throw new RuntimeFailure("usage", Usage());
             var command = args[0];
+            if (command is "bot" or "agent")
+            {
+                if (args.Length < 2)
+                    throw new RuntimeFailure("usage", $"Missing subcommand for '{command}'." + Environment.NewLine + Usage());
+                var subcommand = args[1];
+                var subFlags = ParseFlags(args.Skip(2).ToArray());
+                var collabResult = command == "bot"
+                    ? await Collab.RunBotAsync(subFlags, subcommand)
+                    : await Collab.RunAgentAsync(subFlags, subcommand);
+                Console.WriteLine(JsonHelp.Write(collabResult));
+                return 0;
+            }
             var flags = ParseFlags(args.Skip(1).ToArray());
             if (command is "start" or "result" or "publish")
             {
@@ -171,11 +192,13 @@ static class BotRuntimeEntry
     private static string Usage() =>
         """
         Catalog option (all runtime commands): [--catalog <file>] (defaults to ./bots/catalog.json)
+        Direct Collab (Bot):   bot start | status | claim | result --data-root <dir> --bot <id> --event <key> [...]
+        Direct Collab (Agent): agent record-effect | request-operations | complete --data-root <dir> --event-id <id> --turn-token <tok> [...]
         Outreach: start | result | publish --bot --event --data-root --remote [--branch main --catalog <file> --openclaw-agent <id>]
         start: --trigger --text-file; result: --result-file
         Turn tools: record-effect | request-operations | complete --data-root --event-id --turn-token
         DotExchange: dot-exchange --data-root --remote [--branch main --catalog <file> --exchange-dir <dir> --bots <bot1,bot2> --mode once|watch --openclaw-agent <id> --fallback-seconds 300 --max-seconds <n>]
-        Self-tests: --self-test | --outreach-self-test | --dot-exchange-self-test
+        Self-tests: --self-test | --outreach-self-test | --dot-exchange-self-test | --collab-self-test
         Commands: accept, read-view, submit-decision, return-result, resume, recover-publication, record-delivery, judge, --self-test
         Common: --data-root --remote [--branch main --catalog <file>] --namespace --environment
         judge: --policy-file (--intake | --bot --scope --text-file [--source-ref])

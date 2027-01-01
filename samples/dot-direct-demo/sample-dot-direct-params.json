@@ -1,0 +1,27 @@
+{
+  "apply_title": "サンプルDotの直接起動設定を更新する依頼",
+  "apply_notes": [
+    "- 通常指示と定期指示を、それぞれ該当する設定欄へ反映してください。",
+    "- 接続 PC 上に配置した自己完結版 Run-BotRuntime.exe・カタログ・実行設定に合わせて値を置き換えてください。"
+  ],
+  "host_name": "<CONNECTED_PC_NAME>",
+  "runtime_exe": "C:\\BotRuntime\\Run-BotRuntime.exe",
+  "catalog_path": "C:\\BotWork\\sample-repo\\bots\\catalog.json",
+  "execution_config_path": "C:\\BotWork\\sample-repo\\bots\\agent-execution.json",
+  "data_root": "C:\\BotData\\collab-runtime",
+  "bots": [
+    {
+      "bot_id": "sample-task-advisor",
+      "chat_heading": "サンプルタスク担当の通常指示",
+      "routine_heading": "サンプルタスク担当の定期指示",
+      "chat_intro": "サンプルタスク担当Dotの通常指示。本人からの相談・進捗訂正を原文で受付する。",
+      "routine_intro": "サンプルタスク担当Dotの定期判断。最新の進捗を踏まえて案内の要否を判断する。",
+      "quiet_label": "案内",
+      "include_reply_to": true,
+      "capability_bullets": [
+        "・notion-fetch は対象ページの指定範囲を読み取り、取得元・範囲・実際の記載（または未取得理由）を返す。"
+      ],
+      "chat_suppress_zero_notice": false
+    }
+  ]
+}

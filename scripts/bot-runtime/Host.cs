@@ -172,7 +172,7 @@ sealed class RuntimeHost
             operation.State = "result_recorded";
             var evidenceId = "result-" + operationId;
             if (!state.EvidenceRefs.Contains(evidenceId)) state.EvidenceRefs.Add(evidenceId);
-            if (status != "succeeded" && BotCatalog.GetCapability(operation.CapabilityId).Effect == CapabilityEffect.Read)
+            if (status != "succeeded" && catalog.GetDeclaredCapability(operation.CapabilityId).Effect == CapabilityEffect.Read)
             {
                 // 未取得を前提に古い計画の後続操作を実行せず、同じ受付の実結果から判断し直す。
                 foreach (var pending in state.Operations.Skip(state.NextIndex)) pending.State = "superseded";
@@ -296,7 +296,7 @@ sealed class RuntimeHost
 
     private async Task<JsonObject> PlanRegisteredFetchAsync(IntakeState state, BotDefinition bot, string? capabilityId)
     {
-        if (!BotCatalog.AllowsRegisteredFetch(bot, capabilityId))
+        if (!catalog.AllowsRegisteredFetch(bot, capabilityId))
             return Blocked(state, "capability_forbidden", "stop");
         JsonObject arguments;
         if (state.Text.TrimStart().StartsWith('{'))
@@ -384,9 +384,9 @@ sealed class RuntimeHost
         {
             var item = node as JsonObject ?? throw new RuntimeFailure("decision_invalid", "Operation must be an object.");
             var capabilityId = JsonHelp.RequiredString(item, "capability_id");
-            if (!bot.AllowedCapabilities().Contains(capabilityId))
+            if (!bot.AllowedCapabilities(catalog).Contains(capabilityId))
                 throw new RuntimeFailure("capability_forbidden", "Capability is not registered: " + capabilityId);
-            var capability = BotCatalog.GetCapability(capabilityId);
+            var capability = catalog.GetDeclaredCapability(capabilityId);
             var localKey = JsonHelp.RequiredString(item, "local_key");
             var arguments = JsonHelp.CloneObject(JsonHelp.RequiredObject(item, "arguments"));
             RequireArguments(capability, arguments);
@@ -468,7 +468,7 @@ sealed class RuntimeHost
         var path = Path.Combine(dataRoot, "transactions", transactionId, "writes.json");
         if (File.Exists(path)) return ReadWrites(path);
         var committed = IntakeState.FromJson(JsonHelp.ParseObject(JsonHelp.Write(state.ToJson())));
-        if (purpose is "decision" || purpose.StartsWith("handoff-", StringComparison.Ordinal)) MarkNextHandoff(committed);
+        if (purpose is "decision" || purpose.StartsWith("handoff-", StringComparison.Ordinal)) MarkNextHandoff(committed, catalog);
         else if (purpose.StartsWith("result-", StringComparison.Ordinal)) MarkAfterResult(committed);
         // 判断の公開は、採用前の読取集合と照合する。次操作は、その判断自身が公開した記憶を基準にする。
         Dictionary<string, string> required;
@@ -513,7 +513,7 @@ sealed class RuntimeHost
         return writes;
     }
 
-    private static void MarkNextHandoff(IntakeState state)
+    private static void MarkNextHandoff(IntakeState state, BotCatalog catalog)
     {
         if (state.NextIndex >= state.Operations.Count)
         {
@@ -522,7 +522,7 @@ sealed class RuntimeHost
             return;
         }
         var operation = state.Operations[state.NextIndex];
-        var capability = BotCatalog.GetCapability(operation.CapabilityId);
+        var capability = catalog.GetDeclaredCapability(operation.CapabilityId);
         // 能力別の検査が無い書込みは、成功したことにして渡さない。
         if (capability.Effect == CapabilityEffect.Write)
         {
