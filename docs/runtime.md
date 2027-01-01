@@ -73,11 +73,11 @@ Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の
 - **Agent 向け呼び口（`Run-BotRuntime agent`）**:
   - `agent record-effect`: 直接外部書込みの実結果を、Bot 代行結果と同じ `effects` 台帳へ記録します。引数の一致や同一バッチ内の重複を理由に実際の操作・結果を拒否しません。
   - `agent request-operations`: 宣言的能力・トリガー・引数・`Reply` 単独制約を検査し、`--record-status`（`synced` / `failed` / `not_applicable`）とともに確定します。Git の `push` 成功は操作引渡しの前提にしません。
-  - `agent complete`: `quiet` / `uncertain` / `updated` と理由・`--record-status` で確定します。
+  - `agent complete`: `quiet`（通常の見送り）/ `uncertain`（通常の材料不足）/ `updated`（正常な更新）/ `blocked`（続行不能で本人の確認が必要）と理由・`--record-status` で確定します。通常の返信は返信能力（例: `native-reply`）を単独で依頼します。停止報告は `--outcome blocked --reason "<停止理由と本人に確認してほしい点>"` を使い、返信操作は別途依頼しません。Runtime は既存の `stopped`（`stop.reason_code: agent_blocked`）を返し、起動元が `stop.cause` をもとに本人へ報告します。外部操作の確認状況は保守的に不明として返し、記録反映失敗が併存する場合は確認状況と保留記録にも残します。
 - **実行先切替と確定優先・停止報告**:
   - Facade CLI の呼出し後に、最優先で `turn_committed` を確認します。確定済みであれば CLI 異常終了・タイムアウトでも確定判断を採用します。
   - 判断未確定で、優先先の実行終了を確認でき、Facade 応答が `status == "failed"` かつ `failure.kind == "usage_limit"`、かつ代替先が設定されている場合に限り、同じ受付で一度だけ代替先へ切り替えます。初回・固有操作後の継続を問いません。作業の着手状況・既存の外部効果・作業領域の変更は条件にしません。一般的な 429、認証・通信エラー、タイムアウト、終了不明、型付き利用上限を返さない Facade 応答では切り替えません。
-  - 代替先は同じ `workspace` で新しいエージェントセッションを開始します。前任の CLI セッションIDを渡さず、元の依頼・役割・利用可能な操作・既存の要求や実結果・活動記録を参照させます。ファイル、Git、記録、および必要なら外部の反映状況を確認し、済んだ仕事を繰り返さず残りを進めます。成否不明を未実行扱いせず、重大な不利益があり得る状態を解消できなければ停止します。以後は代替先の同じセッションで継続します。セッションIDを確認できなければ新規起動せず停止し、次の独立した受付は優先先から始めます。
+  - 代替先は同じ `workspace` で新しいエージェントセッションを開始します。前任の CLI セッションIDを渡さず、元の依頼・役割・利用可能な操作・既存の要求や実結果・活動記録を参照させます。ファイル、Git、記録、および必要なら外部の反映状況を確認し、済んだ仕事を繰り返さず残りを進めます。成否不明を未実行扱いせず、重大な不利益があり得る状態を解消できなければ `blocked` で停止報告を返します。以後は代替先の同じセッションで継続します。セッションIDを確認できなければ新規起動せず停止し、次の独立した受付は優先先から始めます。
   - 代替先なし・代替先の失敗・その他未解消の異常では、Bot が原因と確認済み／不明の状況を本人へ報告します。切替で解消した失敗は報告しません。通常・定期とも操作・配信・停止報告に実行権取得手順はありません。記録失敗を理由に業務や外部操作を最初から自動再実行しません。
   - 最終完了時点（`complete` または最終 `Reply` 受領時）で `record_sync == "failed"` が未解消の場合は、確定済み判断・送達状態を保持しつつ `pending-records/<botId>.jsonl` へ記録し、`stopped`（`stage: "record_sync"`, `reason_code: "record_sync_failed"`）として返します（正常な見送り `quiet` に見せません）。
   - すべての応答に `execution`（`configured`, `selected`, `session_id`, `attempts`, `fallback`）を含め、`stopped` 応答には `stop`（`stage`, `reason_code`, `is_usage_limit`, `fallback_decision`, `selected_target`, 秘密除去済み短文 `cause`, `confirmation_status`）を含めます。

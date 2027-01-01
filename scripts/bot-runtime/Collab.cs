@@ -387,8 +387,8 @@ static class Collab
         if (subcommand == "complete")
         {
             var outcome = NeedFlag(flags, "outcome");
-            if (outcome is not ("quiet" or "uncertain" or "updated"))
-                throw new RuntimeFailure("decision", "Outcome for 'agent complete' must be quiet, uncertain, or updated.");
+            if (outcome is not ("quiet" or "uncertain" or "updated" or "blocked"))
+                throw new RuntimeFailure("decision", "Outcome for 'agent complete' must be quiet, uncertain, updated, or blocked.");
             var reason = ReadTextFlagOrFile(scratchDir, flags, "reason", "reason-file").Trim();
             if (string.IsNullOrWhiteSpace(reason))
                 throw new RuntimeFailure("decision", "Reason must not be empty.");
@@ -585,11 +585,15 @@ static class Collab
             state.Remove("turn_submission");
 
             if (recordStatus == "failed")
-            {
                 AppendPendingRecord(dataRoot, bot.BotId, eventId, state);
+
+            if (outcome == "blocked")
+                return StopEvent(eventDir, eventId, state, "judgment", "agent_blocked", isUsageLimit: false,
+                    "not_applicable", reason, outcome: outcome);
+
+            if (recordStatus == "failed")
                 return StopEvent(eventDir, eventId, state, "record_sync", "record_sync_failed", isUsageLimit: false,
                     "not_applicable", recordNote ?? "Record sync failed after turn completion.", outcome: outcome);
-            }
 
             state["phase"] = "finished";
             SaveState(eventDir, state);
@@ -679,7 +683,7 @@ static class Collab
                 受付状態（{Path.Combine(eventDir, "state.json")}）、必要なら外部の反映状況を確認してください。
                 {string.Join("\n", (state["last_batch_result_files"] as JsonArray ?? new JsonArray()).Select(node => "- " + node!.GetValue<string>()))}
                 済んだ作業を不必要に繰り返さず、残りを進めてください。
-                成否不明を未実行と決めつけず、重大な不利益があり得て判断できない場合は停止して報告してください。
+                成否不明を未実行と決めつけず、重大な不利益があり得て判断できない場合は agent complete --outcome blocked で停止し、未確認の操作と本人に確認してほしい点を理由に書いてください。
 
                 """ : "";
             return $"""
@@ -709,8 +713,9 @@ static class Collab
                 1. 代行操作を依頼する場合（返信能力は他操作と同時にまとめず、先行操作の結果確認後に単独1件で依頼）:
                    {Path.Combine(scratchDir, $"ops-turn-{turn}.json")} に JSON配列 {"""[{"capability_id":"...","arguments":{...}}]"""} を書き出し、次を実行:
                    {cli} agent request-operations --data-root "{dataRoot}" --event-id "{eventId}" --turn-token "{turnToken}" --reason "<判断理由>" --operations-file "{Path.Combine(scratchDir, $"ops-turn-{turn}.json")}" --record-status "<synced|failed|not_applicable>"
-                2. 代行せず完了する場合（outcome: quiet / uncertain / updated）:
-                   {cli} agent complete --data-root "{dataRoot}" --event-id "{eventId}" --turn-token "{turnToken}" --outcome "<quiet|uncertain|updated>" --reason "<判断理由>" --record-status "<synced|failed|not_applicable>"
+                2. 代行せず確定する場合（outcome: quiet / uncertain / updated / blocked）:
+                   quiet は通常の見送り、uncertain は通常の材料不足、updated は正常な更新完了、blocked は続行できず本人の確認が必要な停止です。通常の返信は返信能力（native-reply 等）、停止報告は blocked の理由を通じて起動元に任せ、返信操作を別途依頼しないでください。
+                   {cli} agent complete --data-root "{dataRoot}" --event-id "{eventId}" --turn-token "{turnToken}" --outcome "<quiet|uncertain|updated|blocked>" --reason "<判断理由>" --record-status "<synced|failed|not_applicable>"
                 """;
         }
 
@@ -734,8 +739,9 @@ static class Collab
             結果を確認のうえ、必ず次のいずれかでターンを確定してください:
             - 追加の代行または単独の返信依頼:
               {cli} agent request-operations --data-root "{dataRoot}" --event-id "{eventId}" --turn-token "{turnToken}" --reason "<判断理由>" --operations-file "{Path.Combine(scratchDir, $"ops-turn-{turn}.json")}" --record-status "<synced|failed|not_applicable>"
-            - 完了（outcome: quiet / uncertain / updated）:
-              {cli} agent complete --data-root "{dataRoot}" --event-id "{eventId}" --turn-token "{turnToken}" --outcome "<quiet|uncertain|updated>" --reason "<判断理由>" --record-status "<synced|failed|not_applicable>"
+            - 代行せず確定（outcome: quiet / uncertain / updated / blocked）:
+              quiet は通常の見送り、uncertain は通常の材料不足、updated は正常な更新完了、blocked は続行できず本人の確認が必要な停止です。通常の返信は返信能力（native-reply 等）、停止報告は blocked の理由を通じて起動元に任せ、返信操作を別途依頼しないでください。
+              {cli} agent complete --data-root "{dataRoot}" --event-id "{eventId}" --turn-token "{turnToken}" --outcome "<quiet|uncertain|updated|blocked>" --reason "<判断理由>" --record-status "<synced|failed|not_applicable>"
             """;
     }
 
@@ -873,7 +879,7 @@ static class Collab
     {
         var effects = state["effects"] as JsonArray ?? new JsonArray();
         string externalOpsStatus;
-        if (state["termination_unconfirmed"]?.GetValue<bool>() == true)
+        if (state["termination_unconfirmed"]?.GetValue<bool>() == true || JsonHelp.OptionalString(state, "outcome") == "blocked")
             externalOpsStatus = "unknown";
         else if (effects.Count == 0)
             externalOpsStatus = "none";
@@ -1088,6 +1094,6 @@ static class Collab
         """
         agent record-effect      --data-root <dir> --event-id <id> --turn-token <tok> --kind <kind> --status <succeeded|unknown|failed|unavailable> (--evidence <text> | --evidence-file <path>) [--arguments-file <path> | --arguments-json <json>]
         agent request-operations --data-root <dir> --event-id <id> --turn-token <tok> (--reason <text> | --reason-file <path>) --operations-file <path> [--record-status <synced|failed|not_applicable> --record-note <text>]
-        agent complete           --data-root <dir> --event-id <id> --turn-token <tok> --outcome <quiet|uncertain|updated> (--reason <text> | --reason-file <path>) [--record-status <synced|failed|not_applicable> --record-note <text>]
+        agent complete           --data-root <dir> --event-id <id> --turn-token <tok> --outcome <quiet|uncertain|updated|blocked> (--reason <text> | --reason-file <path>) [--record-status <synced|failed|not_applicable> --record-note <text>]
         """;
 }

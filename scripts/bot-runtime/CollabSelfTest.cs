@@ -18,6 +18,7 @@ static class CollabSelfTest
             await TestInitialUsageLimitFallbackAndStickinessAsync(tempRoot);
             await TestUsageLimitHandoffAfterResultsAsync(tempRoot);
             await TestFallbackStopsAsync(tempRoot);
+            await TestBlockedHandoffAsync(tempRoot);
             await TestTurnCommittedWinsOverFailureAsync(tempRoot);
             await TestDeliveryOutcomeSeparationAndLedgerAsync(tempRoot);
             await TestRecordSyncFailureHandlingAsync(tempRoot);
@@ -282,6 +283,60 @@ static class CollabSelfTest
         var retainedReceipt = JsonHelp.ParseObject(await File.ReadAllTextAsync(savedReceiptFile!, Utf8));
         Expect(Str(retainedReceipt, "operation_id") == firstOperationId && Str(retainedReceipt, "body") == "initial result",
             "continuing on secondary must not overwrite the primary's original result");
+    }
+
+    private static async Task TestBlockedHandoffAsync(string root)
+    {
+        var (catalog, config, dataRoot, inputPath) = await SetupSimpleEnvAsync(root, "blocked-handoff");
+        const string reason = "Write outcome unknown; confirm the destination before retrying.";
+        foreach (var (ev, outcome, recordStatus) in new[]
+        {
+            ("ev-blocked", "blocked", "not_applicable"),
+            ("ev-blocked-sync-failed", "blocked", "failed"),
+            ("ev-uncertain", "uncertain", "not_applicable"),
+        })
+        {
+            var flags = BotFlags(dataRoot, "demo", ev, "routine", inputPath);
+            var attempts = new List<string>();
+            var resp = await Collab.RunBotAsync(flags, "start", async (input, _) =>
+            {
+                attempts.Add(input.Target.Agent);
+                if (input.Target.Agent == "codex")
+                    return Failed("usage_limit", "Limit before recording the attempted write");
+
+                Expect(input.Prompt.Contains("--outcome blocked", StringComparison.Ordinal),
+                    "handoff prompt must explain how to stop and report");
+                var (eventId, token) = ReadActiveTurn(dataRoot, "demo", ev);
+                await Collab.RunAgentAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["data-root"] = dataRoot, ["event-id"] = eventId, ["turn-token"] = token,
+                    ["outcome"] = outcome, ["reason"] = reason, ["record-status"] = recordStatus
+                }, "complete", catalog);
+                return Completed("copilot-session");
+            }, catalog, config);
+
+            Expect(attempts.SequenceEqual(["codex", "github-copilot"]), "expected one handoff and no retry");
+            Expect(Str(resp, "outcome") == outcome, "completion must preserve the submitted outcome");
+            if (outcome == "blocked")
+            {
+                var stop = resp["stop"] as JsonObject;
+                Expect(Str(resp, "status") == "stopped" && Str(stop, "reason_code") == "agent_blocked"
+                    && Str(stop, "cause") == reason && stop?["is_usage_limit"]?.GetValue<bool>() == false,
+                    "blocked handoff must return a reportable stop with the agent's reason, not a usage failure");
+                Expect(Str(stop?["confirmation_status"] as JsonObject, "external_operations") == "unknown"
+                    && Str(stop?["confirmation_status"] as JsonObject, "record_sync") == recordStatus,
+                    "the stop must preserve uncertainty and expose sync status");
+                var repeat = await Collab.RunBotAsync(flags, "start", (_, _) => throw new InvalidOperationException("Blocked judgment must not restart"), catalog, config);
+                Expect(JsonNode.DeepEquals(repeat["stop"], stop), "repeated start must return the saved stop");
+            }
+            else
+            {
+                Expect(Str(resp, "status") == "finished" && resp["stop"] is null,
+                    "ordinary uncertainty must still finish without a stop report");
+            }
+        }
+        var pendingPath = Path.Combine(dataRoot, "pending-records", "demo.jsonl");
+        Expect(File.ReadAllLines(pendingPath).Length == 1, "blocked with failed sync must retain its pending record");
     }
 
     private static async Task TestFallbackStopsAsync(string root)
