@@ -90,7 +90,7 @@ sealed class BotCatalog
             && value.TryGetValue<string>(out var text)
             && !string.IsNullOrWhiteSpace(text);
 
-        if (capability.AllowedArguments is { Length: > 0 } allowedArgs)
+        if (capability.AllowedArguments is { } allowedArgs)
         {
             foreach (var key in arguments.Select(pair => pair.Key))
             {

@@ -210,7 +210,9 @@ static class Outreach
             }
             string? deliveryStatus = null;
             string? deliveryReference = null;
-            if (step > 0 && operation?["capability_id"]?.GetValue<string>() == "native-reply")
+            var inspectCapId = operation?["capability_id"]?.GetValue<string>();
+            if (step > 0 && !string.IsNullOrWhiteSpace(inspectCapId)
+                && (string.Equals(inspectCapId, "native-reply", StringComparison.Ordinal) || TryIsReplyFromSavedCatalog(dir, inspectCapId)))
             {
                 var receiptPath = Path.Combine(dir, $"receipt-{step}.json");
                 if (File.Exists(receiptPath))
@@ -388,7 +390,7 @@ static class Outreach
         return (writes, bases, merges);
     }
 
-    public static async Task<JsonObject> RecordEffectAsync(Dictionary<string, string> flags)
+    public static async Task<JsonObject> RecordEffectAsync(Dictionary<string, string> flags, BotCatalog? catalog = null)
     {
         var root = Path.GetFullPath(NeedFlag(flags, "data-root"));
         var eventId = NeedEventIdFlag(flags);
@@ -413,9 +415,10 @@ static class Outreach
                 throw new RuntimeFailure("invalid_state", "Event is not in an active uncommitted judging turn.");
             if (state["turn_token"]?.GetValue<string>() != turnToken)
                 throw new RuntimeFailure("invalid_turn_token", "Turn token does not match the active turn.");
+            var resolvedCatalog = catalog ?? ResolveCatalogForState(flags, state);
             var turn = state["turn"]?.GetValue<int>() ?? 1;
             var effects = (JsonArray)(state["effects"] ??= new JsonArray());
-            ExternalEffects.RecordAgentEffect(effects, turn, kind, args, status, evidence);
+            ExternalEffects.RecordAgentEffect(effects, turn, kind, args, status, evidence, resolvedCatalog);
             SaveState(dir, state);
             return new JsonObject
             {
@@ -761,7 +764,7 @@ static class Outreach
             var revision = JsonHelp.OptionalString(state, "turn_revision") ?? await publisher.SnapshotAsync();
 
             if (submission["confirmation"] is JsonObject confirmation && bot.Outreach && state["trigger"]?.ToString() == "chat")
-                await RecordAcknowledgementAsync(confirmation, state["reply_to"]?.ToString(), bot.BotId, id, input, cache, revision, prefix, writes, bases);
+                await RecordAcknowledgementAsync(confirmation, state["reply_to"]?.ToString(), bot.BotId, id, input, cache, revision, prefix, writes, bases, catalog);
 
             var currentStep = state["step"]?.GetValue<int>() ?? 0;
             if (turnKind == "complete")
@@ -799,7 +802,7 @@ static class Outreach
                 writes[prefix + $"decision-{opStep}.json"] = new JsonObject
                 {
                     ["turn"] = turn,
-                    ["outcome"] = cap == "native-reply" ? "notify" : "operation",
+                    ["outcome"] = catalog.IsReplyCapability(cap) ? "notify" : "operation",
                     ["reason"] = reason,
                     ["operation"] = opObj.DeepClone()
                 }.ToJsonString();
@@ -817,7 +820,8 @@ static class Outreach
                 }).ToArray())
             }.ToJsonString();
 
-            var replyItem = assigned.FirstOrDefault(item => item.Op["capability_id"]?.GetValue<string>() == "native-reply");
+            var replyItem = assigned.FirstOrDefault(item =>
+                item.Op["capability_id"]?.GetValue<string>() is string cid && catalog.IsReplyCapability(cid));
             if (replyItem.Op is not null && bot.Outreach)
             {
                 var owners = new[] { bot.BotId }.Concat(bot.PeerBots).Distinct(StringComparer.Ordinal);
@@ -850,7 +854,7 @@ static class Outreach
             state["step"] = first.Step;
             state["operation_id"] = first.OpId;
             state["operation"] = first.Op.DeepClone();
-            state["outcome"] = assigned.Count == 1 && firstCap == "native-reply" ? "notify" : "operation";
+            state["outcome"] = assigned.Count == 1 && catalog.IsReplyCapability(firstCap) ? "notify" : "operation";
             state["pending_operations"] = new JsonArray(assigned.Skip(1).Select(item => (JsonNode)new JsonObject
             {
                 ["step"] = item.Step,
@@ -1135,7 +1139,7 @@ static class Outreach
 
         File.WriteAllText(Path.Combine(dir, $"receipt-{currentStep}.json"), JsonHelp.Write(receipt));
         var operation = (JsonObject)state["operation"]!;
-        var reply = operation["capability_id"]!.ToString() == "native-reply";
+        var reply = catalog.IsReplyCapability(operation["capability_id"]!.ToString());
         if (!reply && status == "prepared")
             throw new RuntimeFailure("result", "Prepared is a reply status");
 
@@ -1214,7 +1218,7 @@ static class Outreach
             state["step"] = nextStep;
             state["operation_id"] = nextOpId;
             state["operation"] = nextOp.DeepClone();
-            state["outcome"] = nextCap == "native-reply" ? "notify" : "operation";
+            state["outcome"] = catalog.IsReplyCapability(nextCap) ? "notify" : "operation";
             Save("waiting");
             return new JsonObject
             {
@@ -1244,8 +1248,25 @@ static class Outreach
         return await Prepare(batchWrites, new Dictionary<string, string>(StringComparer.Ordinal), null, "think", $"result-{currentStep}");
     }
 
+    private static bool TryIsReplyFromSavedCatalog(string eventDir, string capabilityId)
+    {
+        var statePath = Path.Combine(eventDir, "state.json");
+        if (!File.Exists(statePath)) return false;
+        try
+        {
+            var state = JsonHelp.ParseObject(File.ReadAllText(statePath));
+            var catPath = JsonHelp.OptionalString(state, "catalog_path");
+            if (string.IsNullOrWhiteSpace(catPath) || !File.Exists(catPath)) return false;
+            return BotCatalog.Load(catPath).IsReplyCapability(capabilityId);
+        }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or RuntimeFailure)
+        {
+            return false;
+        }
+    }
+
     private static async Task RecordAcknowledgementAsync(JsonObject evidence, string? replyTo, string bot, string currentEvent,
-        string input, string cache, string revision, string sourcePrefix, Dictionary<string, string> writes, Dictionary<string, string> bases)
+        string input, string cache, string revision, string sourcePrefix, Dictionary<string, string> writes, Dictionary<string, string> bases, BotCatalog catalog)
     {
         var operation = evidence["operation_id"]?.ToString() ?? "";
         var match = Regex.Match(operation, @"\A(event-[a-f0-9]{64})-([1-9][0-9]*)\z");
@@ -1265,7 +1286,8 @@ static class Outreach
         var receipt = JsonHelp.ParseObject(resultText);
         var action = JsonHelp.ParseObject(decisionText)["operation"];
         if (receipt["operation_id"]?.ToString() != operation || receipt["status"]?.ToString() != "prepared"
-            || action?["capability_id"]?.ToString() != "native-reply") return;
+            || action?["capability_id"]?.ToString() is not string actionCap
+            || !catalog.IsReplyCapability(actionCap)) return;
         var body = action["arguments"]!["body"]!.ToString();
         var quote = evidence["source_quote"]?.ToString();
         var excerpt = evidence["body_quote"]?.ToString();

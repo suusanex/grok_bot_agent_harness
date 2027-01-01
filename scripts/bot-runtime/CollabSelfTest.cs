@@ -21,6 +21,7 @@ static class CollabSelfTest
             await TestDeliveryOutcomeSeparationAndLedgerAsync(tempRoot);
             await TestRecordSyncFailureHandlingAsync(tempRoot);
             await TestClaimsStatusAndResultIdempotencyAsync(tempRoot);
+            await TestPreparedToConfirmedAndPreparingRecoveryAsync(tempRoot);
             await TestHelpInterfacesAsync();
         }
         finally
@@ -101,6 +102,20 @@ static class CollabSelfTest
             BotCatalog.ValidateArguments(appendDef, new JsonObject { ["body"] = "ok", ["extra"] = "no" });
             return Task.CompletedTask;
         });
+
+        // allowed_arguments: []（空配列）は全引数を拒否する。
+        var emptyAllowedCap = new CapabilityDefinition(
+            "no-args-write",
+            CapabilityEffect.Write,
+            [],
+            "Accepts no arguments",
+            AllowedArguments: []);
+        await ExpectThrowsAsync("argument_required", () =>
+        {
+            BotCatalog.ValidateArguments(emptyAllowedCap, new JsonObject { ["unexpected"] = "value" });
+            return Task.CompletedTask;
+        });
+        BotCatalog.ValidateArguments(emptyAllowedCap, new JsonObject());
     }
 
     private static async Task TestPreWorkUsageLimitFallbackAndStickinessAsync(string root)
@@ -431,6 +446,99 @@ static class CollabSelfTest
         {
             ["data-root"] = dataRoot, ["bot"] = "demo", ["event"] = "ev-claim-1", ["result-file"] = badResFile
         }, "result", null, catalog, config));
+    }
+
+    private static async Task TestPreparedToConfirmedAndPreparingRecoveryAsync(string root)
+    {
+        var (catalog, config, dataRoot, inputPath) = await SetupSimpleEnvAsync(root, "prep-confirm-recover");
+
+        // 1. prepared -> succeeded(delivery_reference付き) -> confirmed 遷移を検証。
+        var start = await Collab.RunBotAsync(BotFlags(dataRoot, "demo", "ev-prep-to-conf", "routine", inputPath), "start", async (_, _) =>
+        {
+            var (eventId, token) = ReadActiveTurn(dataRoot, "demo", "ev-prep-to-conf");
+            var opsFile = WriteOps(dataRoot, eventId, new JsonArray(new JsonObject
+            {
+                ["capability_id"] = "demo-reply",
+                ["arguments"] = new JsonObject { ["body"] = "Confirm me later" }
+            }));
+            await Collab.RunAgentAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["data-root"] = dataRoot, ["event-id"] = eventId, ["turn-token"] = token,
+                ["reason"] = "Send notification", ["operations-file"] = opsFile
+            }, "request-operations", catalog);
+            return Completed("sess-prep-conf");
+        }, catalog, config);
+
+        var opId = Str(start, "operation_id")!;
+        var prepFile = Path.Combine(root, "prep-1.json");
+        await File.WriteAllTextAsync(prepFile, new JsonObject { ["operation_id"] = opId, ["status"] = "prepared" }.ToJsonString(), Utf8);
+        var prepResp = await Collab.RunBotAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["data-root"] = dataRoot, ["bot"] = "demo", ["event"] = "ev-prep-to-conf", ["result-file"] = prepFile
+        }, "result", (_, _) => throw new InvalidOperationException("Must not re-invoke LLM"), catalog, config);
+        Expect(Str(prepResp, "status") == "finished" && Str(prepResp, "delivery_status") == "prepared", "expected prepared finished");
+
+        var confFile = Path.Combine(root, "conf-1.json");
+        await File.WriteAllTextAsync(confFile, new JsonObject
+        {
+            ["operation_id"] = opId, ["status"] = "succeeded", ["delivery_reference"] = "msg-conf-1"
+        }.ToJsonString(), Utf8);
+        var confResp = await Collab.RunBotAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["data-root"] = dataRoot, ["bot"] = "demo", ["event"] = "ev-prep-to-conf", ["result-file"] = confFile
+        }, "result", (_, _) => throw new InvalidOperationException("Must not re-invoke LLM"), catalog, config);
+        Expect(Str(confResp, "status") == "finished" && Str(confResp, "delivery_status") == "confirmed"
+            && Str(confResp, "delivery_reference") == "msg-conf-1", "expected prepared -> confirmed transition");
+
+        var altConfFile = Path.Combine(root, "conf-2.json");
+        await File.WriteAllTextAsync(altConfFile, new JsonObject
+        {
+            ["operation_id"] = opId, ["status"] = "succeeded", ["delivery_reference"] = "msg-conf-2"
+        }.ToJsonString(), Utf8);
+        await ExpectThrowsAsync("result_conflict", () => Collab.RunBotAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["data-root"] = dataRoot, ["bot"] = "demo", ["event"] = "ev-prep-to-conf", ["result-file"] = altConfFile
+        }, "result", null, catalog, config));
+
+        // 2. preparing 中断状態から bot start の再実行で復旧できることを検証。
+        var recKey = "ev-preparing-recover";
+        var recEventId = Collab.ComputeEventId("demo", recKey);
+        var recEventDir = Path.Combine(dataRoot, "events", recEventId);
+        Directory.CreateDirectory(recEventDir);
+        var recText = await File.ReadAllTextAsync(inputPath, Utf8);
+        await File.WriteAllTextAsync(Path.Combine(recEventDir, "input.txt"), recText, Utf8);
+        await File.WriteAllTextAsync(Path.Combine(recEventDir, "state.json"), new JsonObject
+        {
+            ["event_id"] = recEventId,
+            ["bot_id"] = "demo",
+            ["event_key"] = recKey,
+            ["trigger"] = "routine",
+            ["step"] = 0,
+            ["turn"] = 0,
+            ["effects"] = new JsonArray(),
+            ["pending_operations"] = new JsonArray(),
+            ["recorded_results"] = new JsonObject(),
+            ["record_sync_status"] = "not_applicable",
+            ["configured_execution"] = config.ResolveForBot("demo").ToJson(),
+            ["selected_role"] = "primary",
+            ["selected_target"] = config.DefaultPrimary.ToJson(),
+            ["attempts"] = new JsonArray(),
+            ["fallback"] = new JsonObject { ["switched"] = false, ["reason"] = null },
+            ["phase"] = "preparing"
+        }.ToJsonString(), Utf8);
+
+        var recovered = await Collab.RunBotAsync(BotFlags(dataRoot, "demo", recKey, "routine", inputPath), "start", async (_, _) =>
+        {
+            var (eventId, token) = ReadActiveTurn(dataRoot, "demo", recKey);
+            await Collab.RunAgentAsync(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["data-root"] = dataRoot, ["event-id"] = eventId, ["turn-token"] = token,
+                ["outcome"] = "quiet", ["reason"] = "Recovered from preparing"
+            }, "complete", catalog);
+            return Completed("sess-recovered");
+        }, catalog, config);
+        Expect(Str(recovered, "status") == "finished" && Str(recovered, "outcome") == "quiet",
+            "expected recovery from interrupted preparing phase");
     }
 
     private static async Task TestHelpInterfacesAsync()

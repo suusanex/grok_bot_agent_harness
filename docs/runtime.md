@@ -77,7 +77,7 @@ Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の
   - `agent complete`: `quiet` / `uncertain` / `updated` と理由・`--record-status` で確定します。
 - **実行先切替と確定優先・停止報告**:
   - Facade CLI 終了後、最優先で `turn_committed` を確認します。確定済みであれば CLI 異常終了・タイムアウトでも確定判断を採用します。
-  - `turn_committed == false` での失敗時、①`turn == 1`、②`primary` 実行中かつ `secondary` 設定済み、③`turn_committed == false`、④`effects` 0件、⑤`workspace` 無変更、⑥Facade 応答が `status == "failed"` かつ `failure.kind == "usage_limit"` かつ `failure.workState == "not_started"` の全6条件を満たす場合のみ `secondary` へ1回切り替え、以後の同イベント継続ターンで固定します。次の独立イベントは再び `primary` から開始します。
+  - `turn_committed == false` での失敗時、①`turn == 1`、②`primary` 実行中かつ `secondary` 設定済み、③`turn_committed == false`、④`effects` 0件、⑤`workspace` 無変更、⑥Facade 応答が `status == "failed"` かつ `failure.kind == "usage_limit"` かつ `failure.workState == "not_started"` の全6条件を満たす場合のみ `secondary` へ1回切り替え、以後の同イベント継続ターンで固定します。次の独立イベントは再び `primary` から開始します。なお、`failure.kind == "usage_limit"` および `failure.workState` を返す Facade CLI（`codex_agent_facade` の拡張契約、`suusanex/codex_agent_facade#58` 相当）が必要です。旧 Facade CLI がこれらを返さない場合、本条件は満たされず安全側で `stopped`（切替なし）になります。
   - 最終完了時点（`complete` または最終 `Reply` 受領時）で `record_sync == "failed"` が未解消の場合は、確定済み判断・送達状態を保持しつつ `pending-records/<botId>.jsonl` へ記録し、`stopped`（`stage: "record_sync"`, `reason_code: "record_sync_failed"`）として返します（正常な見送り `quiet` に見せません）。
   - すべての応答に `execution`（`configured`, `selected`, `session_id`, `attempts`, `fallback`）を含め、`stopped` 応答には `stop`（`stage`, `reason_code`, `is_usage_limit`, `fallback_decision`, `selected_target`, 秘密除去済み短文 `cause`, `confirmation_status`）を含めます。
 - **Git の分担**: `repository_path` 指定時は初回のみ `git worktree add --detach` で作業領域を作成します。Harness 自身は `git fetch` / `push`・差分審査・行マージを行わず、最新化・競合解決・commit・push と反映確認はエージェントが担当します。

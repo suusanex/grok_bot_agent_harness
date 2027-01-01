@@ -138,7 +138,7 @@ sealed class RuntimeHost
         var state = await LoadRequiredAsync(intakeId);
         var operation = state.Operations.FirstOrDefault(item => item.OperationId == operationId);
         if (operation is null) return Blocked(state, "unknown_operation", "stop");
-        if (operation.CapabilityId == "native-reply")
+        if (catalog.IsReplyCapability(operation.CapabilityId))
             return Blocked(state, "delivery_use_record_delivery", "record_delivery");
         try
         {
@@ -246,7 +246,7 @@ sealed class RuntimeHost
         using var intakeLock = new ExclusiveLock(Path.Combine(dataRoot, "locks", "intake-" + intakeId + ".lock"));
         var state = await LoadRequiredAsync(intakeId);
         var operation = state.Operations.First(item => item.OperationId == operationId);
-        if (operation.CapabilityId != "native-reply") throw new RuntimeFailure("delivery_mismatch", "Delivery evidence is only attached to a native reply.");
+        if (!catalog.IsReplyCapability(operation.CapabilityId)) throw new RuntimeFailure("delivery_mismatch", "Delivery evidence is only attached to a reply capability.");
         if (operation.State != "handed_off") throw new RuntimeFailure("delivery_not_handed_off", "Delivery evidence arrived before the reply was handed off.");
         var body = JsonHelp.RequiredString(operation.Arguments, "body");
         var bodyHash = Hashing.Sha256(body);
@@ -384,7 +384,8 @@ sealed class RuntimeHost
         {
             var item = node as JsonObject ?? throw new RuntimeFailure("decision_invalid", "Operation must be an object.");
             var capabilityId = JsonHelp.RequiredString(item, "capability_id");
-            if (!bot.AllowedCapabilities(catalog).Contains(capabilityId))
+            var intakeTrigger = string.IsNullOrWhiteSpace(state.Trigger) ? null : state.Trigger;
+            if (!bot.AllowedCapabilities(catalog, intakeTrigger).Contains(capabilityId))
                 throw new RuntimeFailure("capability_forbidden", "Capability is not registered: " + capabilityId);
             var capability = catalog.GetDeclaredCapability(capabilityId);
             var localKey = JsonHelp.RequiredString(item, "local_key");
@@ -403,10 +404,10 @@ sealed class RuntimeHost
         }
         if (operations.Select(item => item.LocalKey).Distinct(StringComparer.Ordinal).Count() != operations.Count)
             throw new RuntimeFailure("decision_invalid", "Operation local keys must be unique.");
-        var nativeCount = operations.Count(item => item.CapabilityId == "native-reply");
-        if (nativeCount > 1 || (nativeCount == 1 && operations[^1].CapabilityId != "native-reply"))
-            throw new RuntimeFailure("reply_order", "A native reply must be the only final operation.");
-        if (continuation == "judge" && (nativeCount > 0 || operations.Count == 0))
+        var replyCount = operations.Count(item => catalog.IsReplyCapability(item.CapabilityId));
+        if (replyCount > 1 || (replyCount == 1 && !catalog.IsReplyCapability(operations[^1].CapabilityId)))
+            throw new RuntimeFailure("reply_order", "A reply capability must be the only final operation.");
+        if (continuation == "judge" && (replyCount > 0 || operations.Count == 0))
             throw new RuntimeFailure("decision_invalid", "A follow-up judgment needs preceding non-reply operations.");
         foreach (var resourceId in updated.Keys)
         {
@@ -448,7 +449,7 @@ sealed class RuntimeHost
             if (snapshot.Progress == "blocked") return Blocked(snapshot, snapshot.BlockCode ?? "blocked", "stop");
             if (snapshot.Progress == "needs_decision") return Blocked(snapshot, "decision_required", "submit_decision");
             if (snapshot.Progress == "result_recorded") return Blocked(snapshot, "result_recorded", "return_result");
-            return ActionForHandoff(snapshot);
+            return ActionForHandoff(snapshot, catalog);
         }
         catch (RuntimeFailure ex)
         {
@@ -534,7 +535,7 @@ sealed class RuntimeHost
         operation.State = "handed_off";
         state.HandedOffOperationId = operation.OperationId;
         state.NextIndex++;
-        if (operation.CapabilityId == "native-reply")
+        if (catalog.IsReplyCapability(operation.CapabilityId))
         {
             state.Progress = "completed";
             state.UnconfirmedReplyOperationId = operation.OperationId;
@@ -576,7 +577,7 @@ sealed class RuntimeHost
             var handed = state.Operations.First(item => item.OperationId == state.HandedOffOperationId);
             if (handed.State == "handed_off")
             {
-                if (handed.CapabilityId == "native-reply") return Finished(state, "reply_unconfirmed");
+                if (catalog.IsReplyCapability(handed.CapabilityId)) return Finished(state, "reply_unconfirmed");
                 var blocked = Blocked(state, "handoff_unconfirmed", "reconcile_result");
                 blocked["operation_id"] = handed.OperationId;
                 return blocked;
@@ -587,12 +588,12 @@ sealed class RuntimeHost
         return Blocked(state, "not_runnable", "stop");
     }
 
-    private static JsonObject ActionForHandoff(IntakeState state)
+    private static JsonObject ActionForHandoff(IntakeState state, BotCatalog catalog)
     {
         if (state.HandedOffOperationId is null) return Finished(state, state.Operations.Count == 0 ? "memory_saved" : "completed");
         var operation = state.Operations.First(item => item.OperationId == state.HandedOffOperationId);
         if (operation.State != "handed_off") return Finished(state, "completed");
-        if (operation.CapabilityId == "native-reply")
+        if (catalog.IsReplyCapability(operation.CapabilityId))
         {
             return new JsonObject
             {

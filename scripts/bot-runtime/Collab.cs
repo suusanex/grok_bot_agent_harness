@@ -77,6 +77,14 @@ static class Collab
                     || !string.Equals(existingInput, text, StringComparison.Ordinal))
                     throw new RuntimeFailure("event_conflict", "Event already exists with a different trigger, reply_to, or input text.");
 
+                if (phase == "preparing")
+                {
+                    var retryWorkspace = await PrepareWorkspaceAsync(dataRoot, eventDir, config, cancellationToken);
+                    state["workspace_path"] = retryWorkspace;
+                    state["has_git_workspace"] = !string.IsNullOrWhiteSpace(config.RepositoryPath);
+                    SaveStateUnderLock(eventDir, state);
+                    return await RunTurnAsync(eventDir, dataRoot, eventId, bot, catalog, config, resolvedTargets, runner, state, cancellationToken);
+                }
                 if (phase == "turn_committed")
                     return await ApplyTurnSubmissionAsync(eventDir, dataRoot, eventId, bot, catalog, config, runner, state, cancellationToken);
                 if (phase == "waiting")
@@ -129,15 +137,31 @@ static class Collab
                 throw new RuntimeFailure("result", "Unknown operation status: " + status);
 
             var recordedResults = EnsureObject(state, "recorded_results");
+            var isPreparedFollowUp = false;
             if (recordedResults.TryGetPropertyValue(opId, out var prevHashNode) && prevHashNode is JsonValue prevVal)
             {
                 var prevHash = prevVal.GetValue<string>();
-                if (!string.Equals(prevHash, rawHash, StringComparison.Ordinal))
+                if (string.Equals(prevHash, rawHash, StringComparison.Ordinal))
+                    return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
+
+                // prepared から実送達確定（succeeded）または配信失敗/不明への明示的遷移のみ許可する。
+                var priorOp = state["operation"] as JsonObject;
+                var priorCapId = priorOp is null ? null : JsonHelp.OptionalString(priorOp, "capability_id");
+                var priorIsReply = !string.IsNullOrWhiteSpace(priorCapId) && catalog.IsReplyCapability(priorCapId);
+                if (priorIsReply
+                    && string.Equals(JsonHelp.OptionalString(state, "operation_id"), opId, StringComparison.Ordinal)
+                    && string.Equals(JsonHelp.OptionalString(state, "delivery_status"), "prepared", StringComparison.Ordinal)
+                    && status is "succeeded" or "failed" or "unknown" or "unavailable")
+                {
+                    isPreparedFollowUp = true;
+                }
+                else
+                {
                     throw new RuntimeFailure("result_conflict", $"Conflicting result resubmitted for operation_id '{opId}'.");
-                return BuildTerminalOrCurrentResponse(eventDir, eventId, state);
+                }
             }
 
-            if (GetPhase(state) != "waiting" || !string.Equals(JsonHelp.OptionalString(state, "operation_id"), opId, StringComparison.Ordinal))
+            if (!isPreparedFollowUp && (GetPhase(state) != "waiting" || !string.Equals(JsonHelp.OptionalString(state, "operation_id"), opId, StringComparison.Ordinal)))
                 throw new RuntimeFailure("unexpected_result", $"No matching pending operation for operation_id '{opId}'.");
 
             var currentStep = state["step"]?.GetValue<int>() ?? 0;
@@ -153,8 +177,20 @@ static class Collab
             if (isReply && status == "succeeded" && string.IsNullOrWhiteSpace(deliveryRef))
                 throw new RuntimeFailure("result", "Reply status 'succeeded' requires a non-empty delivery_reference.");
 
-            var resultFileName = $"result-{currentStep}.json";
+            var resultFileName = isPreparedFollowUp ? $"result-{currentStep}-delivery.json" : $"result-{currentStep}.json";
             await File.WriteAllTextAsync(Path.Combine(eventDir, "results", resultFileName), JsonHelp.Write(receipt), Utf8NoBom, cancellationToken);
+            if (isPreparedFollowUp)
+            {
+                var history = EnsureArray(state, "recorded_result_history");
+                history.Add((JsonNode)new JsonObject
+                {
+                    ["operation_id"] = opId,
+                    ["previous_hash"] = recordedResults[opId]?.DeepClone(),
+                    ["next_hash"] = rawHash,
+                    ["previous_delivery_status"] = "prepared",
+                    ["next_status"] = status
+                });
+            }
             recordedResults[opId] = rawHash;
 
             var effects = EnsureArray(state, "effects");
