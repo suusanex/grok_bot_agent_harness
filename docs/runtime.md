@@ -66,6 +66,8 @@ Grok CLI / OpenClaw のツール・権限・計画機能などは実行環境の
 
 常駐監視・HTTP サーバー・OpenClaw Gateway に依存せず、Bot が利用可能な接続 PC 上で都度起動する経路です。既存の `Outreach`・`dot-exchange`・`Host` はそのまま維持されます。
 
+- **3層分離・1役割=1独立Pluginの適用生成（`Render-DotDirectApply.ps1`）**: 恒久指示と Scheduled タスクへの手順全文の重複貼付を避けるため、①役割ごとの独立した単一正本手順（既定は `-PluginOutDir <dir>` / `-PluginZipDir <dir>` で `<role_id>/`・`<role_id>.zip` として出力する独立 Plugin `.codex-plugin/plugin.json` + `assets/` + `skills/<role_id>/SKILL.md`。Scheduled からカスタム Plugin Skill が参照できないと実機確認された場合のみ `-ProcedureDelivery pc-file` で `<ProcedureRootPath>/<role_id>/SKILL.md` を参照）、②薄い恒久指示振り分け、③スケジュールと対象条件のみの薄い Scheduled トリガー、および必須／不要構成要素の対応表を生成します。`mode` は `direct-runtime`（既定、`templates/dot-direct-skill.md` から生成）と `skill-file`（既存 `SKILL.md` を同梱）を扱い、`-RoleIds` で選択した役割だけ出力しても他役割のディレクトリ・ZIP には触れません。
+
 - **Bot 向け呼び口（`Run-BotRuntime bot`）**:
   - `bot start`: `--execution-config` と `--catalog` から対象 Bot の `primary` / `secondary` 設定を解決し、受付ID（`event-<sha256>`）の作業領域を準備して Agent Facade CLI を同期起動します。同じ受付では保存済み状態を使い、保留中の操作は `waiting`（操作IDと要求）を返し、新規実行として再払い出ししません。`judging` / `turn_committed` の再受付は保存済み状態の照会にとどまり、実行終了を推定して停止や再起動をしません。同期実行の待機が取り消された場合は終了未確認として停止し、外部操作も不明と報告します。
   - `bot status`: 再起動や状態変更を行わず、保存済み状態を返します。受付・セッション・操作IDは記録と結果の対応付けに使い、実行権として使いません。

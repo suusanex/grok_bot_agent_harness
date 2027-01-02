@@ -1,83 +1,40 @@
 # {{APPLY_TITLE}}
 
-これは接続 PC 上の共通 Harness CLI（`Run-BotRuntime.exe bot`）を都度起動する直接連携設定の反映依頼です。以下の各見出しから次の見出しの直前までが、その用途に保存する本文です。見出しとこの前書きは設定本文から除いてください。
+これは、1体の Dot に複数役割を同居させつつ、**3層分離（①役割ごとの独立した単一正本手順、②薄い恒久指示振り分け、③薄い定期トリガー）** と **役割単位の一括整合** で設定を反映・維持するための依頼です。見出しと前書き・対応表は設定本文から除いてください。
 
 {{APPLY_NOTES}}
 
-<!-- BOT_SECTION_START -->
-## {{CHAT_HEADING}}
+## 3層分離・独立Plugin・役割単位一括整合の契約
 
-{{CHAT_INTRO}}設定や導入の依頼は受付から除く。Bot は受付・固有操作の実行・確定済み返信の配信・未解消障害の報告だけを担当し、調査・判断・記憶編集・Git 反映はバックエンドエージェントに委ねる。
+1. **手順の単一正本**: 各役割の実行手順（PowerShell 呼出し・状態遷移・固有操作条件・停止報告ルール）の単一正本は以下に置きます。恒久指示（Custom Rules / 通常指示）や Scheduled タスク本文に手順全文や PowerShell コードを複製しないでください。
+{{PROCEDURE_SOURCE_DESCRIPTION}}
+2. **役割ごとの独立更新単位**: 各役割は独立した手順（Plugin または役割別手順ファイル）・恒久指示の薄い振り分け・対応表に列挙した必要な定期タスクを1組として扱います。他役割・同居する既存用途の常設指示・対象外の既存 Scheduled タスクは維持してください。
+3. **保存前の必須構成要素チェック（片肺適用・無断新設の禁止）**:
+   - 役割ごとに、対応表の **必須構成要素**（①単一正本手順が存在・参照可能、②恒久指示にその役割の通常受付振り分けが存在・一意特定可能、③対応表に記載された必要な定期タスクがすべて存在・一意特定可能）を確認してください。
+   - **「定期起動：不要」と明記された役割で定期タスクが存在しないこと自体は、不足や保留理由ではありません。**
+   - 必須構成要素のうち **いずれか1つ以上が不足または一意特定不可** で、かつ本人の選択（新設／見送り）がまだ明示されていない役割は、無断の部分適用（片肺適用）も無断の新規作成もせず、**その役割全体の変更（Plugin 導入・更新、恒久指示への追加・更新、定期タスクの作成・更新のすべて）を保留**してください。
+   - 保留した役割ごとに不足要素（定期タスクならタスク名・標準スケジュール・対象条件、通常受付なら振り分け項目、手順なら Plugin 名またはファイルパス）を示し、本人に次の2択を確認してください:
+     - **(1) 不足している構成要素を新設・導入して、役割単位で揃えて適用する**
+     - **(2) その役割自体の適用を見送る（既存設定があれば維持し、一部だけの反映は行わない）**
+   - 本人が依頼時または返信で選択を明示した役割は、その選択どおり役割単位で反映（不足要素を揃えて適用）または見送り（既存維持）してください。
+   - 役割ごとの手順は独立しているため、ある役割を保留・見送りにしても、必須構成要素が揃っている（または本人が選択済みの）他の役割の適用は妨げません。
+4. **既存定期タスクの引き継ぎ**: 既存の定期タスクを更新するときは、現在の曜日・時刻・タイムゾーン・有効状態・通知先を引き継いでください。
+5. **保存後の報告**: 役割単位ごとに「適用・読返し完了（手順参照先・通常振り分け・該当する定期タスク名/スケジュール/有効状態）」「本人判断待ち（不足要素と2択）」「見送り（既存維持）」「未反映（理由）」を報告してください。
 
-利用可能な接続 PC（{{HOST_NAME}}）の pwsh（PowerShell 7.4 以上）で都度起動する。常駐監視・Gateway・交換ファイル監視には依存しない。
-プラットフォームから安定したメッセージIDを得られる場合は `$eventId = "chat-<メッセージID>"` とし、得られない場合は最初の書込み前に1回だけ `$eventId = "chat-<単一GUIDリテラル>-<原文SHA256先頭16桁>"` をリテラルとして固定し、この受付の全呼出しで維持する。再接続時に `Get-Date` や `[guid]::NewGuid()` で再生成しない。
+## 役割・Dot構成要素の対応表
 
-```powershell
-$utf8 = [Text.UTF8Encoding]::new($false)
-$bot = '{{BOT_ID}}'
-$runtimeExe = '{{RUNTIME_EXE}}'
-$catalog = '{{CATALOG_PATH}}'
-$execConfig = '{{EXECUTION_CONFIG_PATH}}'
-$dataRoot = '{{DATA_ROOT}}'
-$inputDir = Join-Path $dataRoot 'intake-inputs'
-[IO.Directory]::CreateDirectory($inputDir) | Out-Null
-$eventFileKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes("$bot|$eventId"))).ToLowerInvariant().Substring(0, 32)
-$inputPath = Join-Path $inputDir "$bot-$eventFileKey.txt"
-if (!(Test-Path -LiteralPath $inputPath -PathType Leaf)) {
-    [IO.File]::WriteAllText($inputPath, $rawUserText, $utf8)
-}
-$rawOutput = & {
-{{CHAT_START_CALL}}
-}
+{{ROLE_MAPPING_TABLE}}
+
+## 恒久指示（Custom Rules / 通常指示）の薄い振り分け
+
+既存の他用途の常設指示を保ったまま、適用対象の役割についてだけ以下の薄い振り分けを追加・更新してください（保留・見送り役割の行は追加・変更しないでください）。
+
+```text
+{{CUSTOM_RULES_BLOCK}}
 ```
 
-終了コード 0 で返る JSON を `$resp = $rawOutput | ConvertFrom-Json` で読み、その `status` に従う（同じ受付の途中断絶や状態照会には `bot status` を使う）。
-・`finished`: 終了。`outcome` が `quiet`・`uncertain` の場合は{{QUIET_LABEL}}を送らない。`delivery_status` が `confirmed`（送達確認済み）か `prepared`（準備済み・実送達未確認）かを区別する。
-・`waiting`: 手元の実結果を回収できる場合は `bot result` に渡す。成否が不明な操作を未実行とみなさず、解消できなければ停止して本人へ報告する。
-・`judging` / `turn_committed`: `bot status` で状態を確認する。同期実行の終了が確認できず解消しない場合は、操作の成否を不明として停止・報告し、再実行しない。
-・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、指定操作を実行する。中断後は既存の結果や記録を確認し、済んだ操作を不必要に繰り返さない。成否不明を未実行とみなさない。
-業務上の調査・既出判定・抑制判断を Bot 側でやり直したり、chat 履歴等を理由に返信操作を独断で抑止したりしない。
-{{CAPABILITY_BULLETS}}
-・返信能力（`native-reply` 等）で送達確認を取れない環境では、`status = "prepared"` を `bot result` へ渡して返信準備の記録を確認してから、指定本文を1回投稿する。既に投稿済み、または投稿したか不明なら再送しない。実送達を確認できた場合のみ `delivery_reference` 付きの `status = "succeeded"` を渡す。
-操作結果 JSON（`operation_id`, `status = succeeded|failed|unavailable|unknown|prepared`, 取得内容または失敗理由）は UTF-8（BOMなし）で `$resultPath` へ保存し、`& $runtimeExe bot result --catalog $catalog --execution-config $execConfig --data-root $dataRoot --bot $bot --event $eventId --result-file $resultPath` を呼ぶ。返った JSON が再び `execute` の間は `$resp`・`$opId`・`$resultPath` を更新して同じ手順で順次処理する。
-・`stopped`: 再依頼や自動再実行をせず、失敗したバックエンドの再起動にも依存せず、次の停止報告ルールで本人へ1回報告する。`stop.reason_code` が `agent_blocked` の場合も通常の見送りではない。`stop.cause` にある続行不能の理由と本人に確認してほしい点を伝える。
+## Scheduled（定期タスク）の薄いトリガー
 
-未解消停止・配信失敗/不明・記憶反映失敗・CLI 自体を起動できない PC 接続/PowerShell 障害で終える場合は、本人のこのチャットへ同じ受付につき1回、受付日時（日本時間）、停止段階、実行先（判明時）、確認できた原因（利用上限と判定できた場合はその旨）、受付・判断・外部操作・記録反映・送達の確認状況（不明は不明）を簡潔に報告する。生ログ全文や秘密情報は転載しない。正常な見送りや、利用上限切替で解消した失敗は障害として通知しない。{{CHAT_ZERO_NOTICE_TAIL}}
+適用対象かつ定期起動が必要な役割についてのみ、各タスクへ以下の薄いトリガー本文を適用してください（定期起動が不要な役割には作成せず、保留・見送り役割のタスクは作成・変更しないでください）。
 
-## {{ROUTINE_HEADING}}
-
-{{ROUTINE_INTRO}}Bot は受付・固有操作の実行・確定済み返信の配信・未解消障害の報告だけを担当し、調査・判断・記憶編集・Git 反映はバックエンドエージェントに委ねる。
-
-利用可能な接続 PC（{{HOST_NAME}}）の pwsh（PowerShell 7.4 以上）で都度起動する。常駐監視・Gateway・交換ファイル監視には依存しない。
-トリガー文脈からタスク識別子と予定起動日時（タイムゾーン付き ISO 8601）を得られる場合は `$eventId = "<タスク識別子>_<予定起動日時>"` とする。得られない新規起動でも最初の書込み前に1回だけ `$eventId = "routine-<タスク識別子>-<単一GUIDリテラル>"` をリテラルとして固定し、この実行の全呼出しで維持する。再接続時に `Get-Date` や `[guid]::NewGuid()` で再生成しない。
-
-```powershell
-$utf8 = [Text.UTF8Encoding]::new($false)
-$bot = '{{BOT_ID}}'
-$runtimeExe = '{{RUNTIME_EXE}}'
-$catalog = '{{CATALOG_PATH}}'
-$execConfig = '{{EXECUTION_CONFIG_PATH}}'
-$dataRoot = '{{DATA_ROOT}}'
-$inputDir = Join-Path $dataRoot 'intake-inputs'
-[IO.Directory]::CreateDirectory($inputDir) | Out-Null
-$eventFileKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes("$bot|$eventId"))).ToLowerInvariant().Substring(0, 32)
-$inputPath = Join-Path $inputDir "$bot-$eventFileKey.txt"
-if (!(Test-Path -LiteralPath $inputPath -PathType Leaf)) {
-    [IO.File]::WriteAllText($inputPath, $routineInputText, $utf8)
-}
-$rawOutput = & $runtimeExe bot start --catalog $catalog --execution-config $execConfig --data-root $dataRoot --bot $bot --event $eventId --trigger routine --text-file $inputPath
-```
-
-終了コード 0 で返る JSON を `$resp = $rawOutput | ConvertFrom-Json` で読み、その `status` に従う（同じ受付の途中断絶や状態照会には `bot status` を使う）。
-・`finished`: 終了。`outcome` が `quiet`・`uncertain` の場合は{{QUIET_LABEL}}を送らず静かに終える。`delivery_status` が `confirmed`（送達確認済み）か `prepared`（準備済み・実送達未確認）かを区別する。
-・`waiting`: 手元の実結果を回収できる場合は `bot result` に渡す。成否が不明な操作を未実行とみなさず、解消できなければ停止して本人へ報告する。
-・`judging` / `turn_committed`: `bot status` で状態を確認する。同期実行の終了が確認できず解消しない場合は、操作の成否を不明として停止・報告し、再実行しない。
-・`execute`: `$opId = $resp.operation_id` と `$resultPath = Join-Path $inputDir "$bot-$eventFileKey-$opId-result.json"` を置き、指定操作を実行する。中断後は既存の結果や記録を確認し、済んだ操作を不必要に繰り返さない。成否不明を未実行とみなさない。
-業務上の調査・既出判定・抑制判断を Bot 側でやり直したり、chat 履歴等を理由に返信操作を独断で抑止したりしない。
-{{CAPABILITY_BULLETS}}
-・返信能力（`native-reply` 等）で送達確認を取れない環境では、`status = "prepared"` を `bot result` へ渡して返信準備の記録を確認してから、指定本文を1回投稿する。既に投稿済み、または投稿したか不明なら再送しない。実送達を確認できた場合のみ `delivery_reference` 付きの `status = "succeeded"` を渡す。
-操作結果 JSON（`operation_id`, `status = succeeded|failed|unavailable|unknown|prepared`, 取得内容または失敗理由）は UTF-8（BOMなし）で `$resultPath` へ保存し、`& $runtimeExe bot result --catalog $catalog --execution-config $execConfig --data-root $dataRoot --bot $bot --event $eventId --result-file $resultPath` を呼ぶ。返った JSON が再び `execute` の間は `$resp`・`$opId`・`$resultPath` を更新して同じ手順で順次処理する。
-・`stopped`: 再依頼や自動再実行をせず、失敗したバックエンドの再起動にも依存せず、次の停止報告ルールで本人へ1回報告する。`stop.reason_code` が `agent_blocked` の場合も通常の見送りではない。`stop.cause` にある続行不能の理由と本人に確認してほしい点を伝える。
-
-未解消停止・配信失敗/不明・記憶反映失敗・CLI 自体を起動できない PC 接続/PowerShell 障害で終える場合は、本人のこのチャットへ同じ受付につき1回、予定起動日時（日本時間）、停止段階、実行先（判明時）、確認できた原因（利用上限と判定できた場合はその旨）、受付・判断・外部操作・記録反映・送達の確認状況（不明は不明）を簡潔に報告する。生ログ全文や秘密情報は転載しない。正常な取得0件、正常な見送り、または利用上限切替で解消した失敗は通知しない。
-<!-- BOT_SECTION_END -->
+{{SCHEDULED_TRIGGERS_BLOCK}}

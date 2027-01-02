@@ -1,9 +1,13 @@
 {
-  "apply_title": "サンプルDotの直接起動設定を更新する依頼",
+  "apply_title": "サンプルDotの直接起動設定（3層分離・役割単位整合）を更新する依頼",
   "apply_notes": [
-    "- 通常指示と定期指示を、それぞれ該当する設定欄へ反映してください。",
-    "- 接続 PC 上に配置した自己完結版 Run-BotRuntime.exe・カタログ・実行設定に合わせて値を置き換えてください。"
+    "- 1役割 = 1独立Plugin とし、恒久指示には薄い振り分けのみ、Scheduled タスクにはスケジュールと対象条件のみを置きます。",
+    "- 必須構成要素（単一正本手順・恒久指示振り分け・必要な定期タスク）のいずれかが不足する役割は、無断の部分適用も無断の新規作成もせず本人へ2択確認してください。",
+    "- 接続 PC 上に配置した自己完結版 Run-BotRuntime.exe・カタログ・実行設定に合わせて各値を置き換えてください。"
   ],
+  "plugin_author": "Sample Author",
+  "plugin_developer": "Sample Author",
+  "plugin_category": "Productivity",
   "host_name": "<CONNECTED_PC_NAME>",
   "runtime_exe": "C:\\BotRuntime\\Run-BotRuntime.exe",
   "catalog_path": "C:\\BotWork\\sample-repo\\bots\\catalog.json",
@@ -12,10 +16,31 @@
   "bots": [
     {
       "bot_id": "sample-task-advisor",
-      "chat_heading": "サンプルタスク担当の通常指示",
-      "routine_heading": "サンプルタスク担当の定期指示",
-      "chat_intro": "サンプルタスク担当Dotの通常指示。本人からの相談・進捗訂正を原文で受付する。",
-      "routine_intro": "サンプルタスク担当Dotの定期判断。最新の進捗を踏まえて案内の要否を判断する。",
+      "display_name": "サンプルタスク担当",
+      "mode": "direct-runtime",
+      "plugin": {
+        "name": "dot-sample-task-advisor",
+        "version": "0.1.0",
+        "display_name": "サンプルタスク担当",
+        "description": "サンプルタスクの相談・定期確認を接続 PC 直接起動へ渡す独立 Plugin。",
+        "short_description": "サンプルタスクの相談と定期確認",
+        "long_description": "接続 PC 上の Run-BotRuntime.exe bot へ通常相談と定期確認を渡す役割単一正本スキルです。",
+        "default_prompts": [
+          "サンプルタスクの進捗を確認して"
+        ]
+      },
+      "skill_description": "サンプルタスクの相談・進捗訂正・定期案内を接続 PC 直接起動で処理するときに使う。",
+      "chat_routing": "サンプルタスクの相談・進捗訂正を受けたときは `sample-task-advisor` を使う。",
+      "chat_intro": "本人からの相談・進捗訂正を原文で受付する。",
+      "routine_intro": "最新の進捗を踏まえて案内の要否を判断する。",
+      "routine_tasks": [
+        {
+          "task_name": "サンプルタスクの定期確認",
+          "match_hint": "既存のサンプルタスク定期タスク",
+          "schedule": "毎日 09:00 Asia/Tokyo",
+          "target_condition": "サンプルタスク定期確認"
+        }
+      ],
       "quiet_label": "案内",
       "include_reply_to": true,
       "capability_bullets": [
