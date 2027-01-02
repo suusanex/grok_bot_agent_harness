@@ -10,7 +10,9 @@
 
 調査・外部書込みはバックエンドが許可範囲で直接実行し、起動元固有の能力だけを代行依頼します。移行時はカタログと代行指示から `hatena-save` を外してください。直接保存は `record-effect` の kind に `hatena-save`、引数に url を指定し、同じ記事の再実行を防ぎます。
 
-## 組み込み 5 能力の契約
+## 宣言的能力契約と既定 5 能力
+
+利用側は `bots/catalog.json` のトップレベル `capabilities` 配列に能力 ID・効果区分（`read` / `write` / `reply`）・説明・`required_arguments`・`allowed_arguments`・`enum_arguments`・`conditional_required_arguments`・`allowed_triggers`・`dedup_arguments` を宣言できます。省略時は後方互換のため以下の既定 5 能力が使われます。
 
 | capability_id | Effect | 必須 `arguments` | 引数検証・境界 |
 | --- | --- | --- | --- |

@@ -2,32 +2,50 @@ using System.Text.Json.Nodes;
 
 namespace BotRuntime;
 
-// 利用側カタログで宣言したBot・記憶資源と、共通Runtimeの組み込み能力を組み合わせて許可境界を強制する。
+// 利用側カタログで宣言したBot・記憶資源・能力定義を組み合わせて許可境界を強制する。
 sealed class BotCatalog
 {
     internal const string ContractVersion = "issue23-runtime-1";
 
-    private static readonly CapabilityDefinition[] BuiltInCapabilities =
+    internal static readonly CapabilityDefinition[] BuiltInCapabilities =
     [
         new("notion-fetch", CapabilityEffect.Read, ["target"],
             "起動元BotのNotion接続による指定ページの指定範囲読取。arguments.target は対象と範囲。結果は取得元・範囲・実際の記載（または未取得理由）として返る。"),
         new("x-fetch", CapabilityEffect.Read, ["kind"],
-            "起動元Grok BotのX接続による読取専用操作。arguments.kind に \"search\"（Xの投稿検索）・\"bookmarks\"（本人のXブックマーク読取）・\"likes\"（本人のXいいね読取）のいずれかを必須指定し、\"search\" では arguments.query（クエリ・期間・対象アカウント等）、\"bookmarks\"・\"likes\" では arguments.range（件数・期間等の取得範囲）を必須指定する。結果は取得元・範囲・投稿本文・URL・発信者・日時（または利用不能）として返る。"),
+            "起動元Grok BotのX接続による読取専用操作。arguments.kind に \"search\"（Xの投稿検索）・\"bookmarks\"（本人のXブックマーク読取）・\"likes\"（本人のXいいね読取）のいずれかを必須指定し、\"search\" では arguments.query（クエリ・期間・対象アカウント等）、\"bookmarks\"・\"likes\" では arguments.range（件数・期間等の取得範囲）を必須指定する。結果は取得元・範囲・投稿本文・URL・発信者・日時（または利用不能）として返る。",
+            EnumArguments: new Dictionary<string, string[]>(StringComparer.Ordinal) { ["kind"] = ["search", "bookmarks", "likes"] },
+            ConditionalRequiredArguments:
+            [
+                new("kind", ["search"], ["query"]),
+                new("kind", ["bookmarks", "likes"], ["range"])
+            ]),
         new("notion-question", CapabilityEffect.Write, [],
-            "起動元BotのNotion接続による既存質問先への本人向け質問の登録・更新。読取の代用にはせず、既存条件下で arguments に target（対象）と question（質問文）を明示する。"),
+            "起動元BotのNotion接続による既存質問先への本人向け質問の登録・更新。読取の代用にはせず、既存条件下で arguments に target（対象）と question（質問文）を明示する。",
+            DedupArguments: ["target", "question"]),
         new("notion-append", CapabilityEffect.Write, ["body"],
-            "チャットで得た共有可能な記録を起動元Botが指定済みのNotion記録先に追記する。arguments は body（追記する本文）のみ。保存先変更、既存記録の変更・削除は不可。"),
+            "チャットで得た共有可能な記録を起動元Botが指定済みのNotion記録先に追記する。arguments は body（追記する本文）のみ。保存先変更、既存記録の変更・削除は不可。",
+            AllowedArguments: ["body"],
+            AllowedTriggers: ["chat"],
+            DedupArguments: ["body"]),
         new("native-reply", CapabilityEffect.Reply, ["body"],
             "起動元Botから本人への返信・通知。outcome を notify にし、arguments.body に本人へ届ける本文を書く。")
     ];
 
     public IReadOnlyList<ResourceDefinition> Resources { get; }
     public IReadOnlyList<BotDefinition> Bots { get; }
+    public IReadOnlyList<CapabilityDefinition> Capabilities { get; }
+    public bool UsesCustomCapabilities { get; }
 
-    public BotCatalog(IReadOnlyList<ResourceDefinition> resources, IReadOnlyList<BotDefinition> bots)
+    public BotCatalog(
+        IReadOnlyList<ResourceDefinition> resources,
+        IReadOnlyList<BotDefinition> bots,
+        IReadOnlyList<CapabilityDefinition>? capabilities = null,
+        bool usesCustomCapabilities = false)
     {
         Resources = resources;
         Bots = bots;
+        Capabilities = capabilities ?? BuiltInCapabilities;
+        UsesCustomCapabilities = usesCustomCapabilities;
     }
 
     public BotDefinition GetBot(string botId) =>
@@ -35,6 +53,22 @@ sealed class BotCatalog
 
     public ResourceDefinition GetResource(string resourceId) =>
         Resources.FirstOrDefault(resource => resource.ResourceId == resourceId) ?? throw new RuntimeFailure("unknown_resource", "Resource is not registered: " + resourceId);
+
+    public bool TryGetCapability(string capabilityId, out CapabilityDefinition? capability)
+    {
+        capability = Capabilities.FirstOrDefault(item => item.CapabilityId == capabilityId);
+        return capability is not null;
+    }
+
+    public CapabilityDefinition GetDeclaredCapability(string capabilityId) =>
+        Capabilities.FirstOrDefault(item => item.CapabilityId == capabilityId)
+            ?? throw new RuntimeFailure("unknown_capability", "Capability is not registered: " + capabilityId);
+
+    public bool IsWriteCapability(string capabilityId) =>
+        Capabilities.Any(item => item.CapabilityId == capabilityId && item.Effect == CapabilityEffect.Write);
+
+    public bool IsReplyCapability(string capabilityId) =>
+        Capabilities.Any(item => item.CapabilityId == capabilityId && item.Effect == CapabilityEffect.Reply);
 
     public static bool IsRegisteredWrite(string capabilityId) =>
         BuiltInCapabilities.Any(item => item.CapabilityId == capabilityId && item.Effect == CapabilityEffect.Write);
@@ -46,7 +80,7 @@ sealed class BotCatalog
     public string DescribeCapability(BotDefinition bot, string capabilityId) =>
         bot.CapabilityDescriptions.TryGetValue(capabilityId, out var custom) && !string.IsNullOrWhiteSpace(custom)
             ? custom
-            : GetCapability(capabilityId).PromptDescription;
+            : GetDeclaredCapability(capabilityId).PromptDescription;
 
     public static void ValidateArguments(CapabilityDefinition capability, JsonObject arguments)
     {
@@ -56,33 +90,64 @@ sealed class BotCatalog
             && value.TryGetValue<string>(out var text)
             && !string.IsNullOrWhiteSpace(text);
 
+        if (capability.AllowedArguments is { } allowedArgs)
+        {
+            foreach (var key in arguments.Select(pair => pair.Key))
+            {
+                if (!allowedArgs.Contains(key, StringComparer.Ordinal))
+                    throw new RuntimeFailure("argument_required", $"Unexpected argument '{key}' for {capability.CapabilityId}.");
+            }
+        }
+
         foreach (var name in capability.RequiredArguments)
         {
             if (!HasText(name))
                 throw new RuntimeFailure("argument_required", "Missing argument: " + capability.CapabilityId + "." + name);
         }
 
-        if (capability.CapabilityId == "notion-append" && arguments.Count != 1)
-            throw new RuntimeFailure("argument_required", "Only body is allowed for notion-append.");
-
-        if (capability.CapabilityId == "x-fetch")
+        if (capability.EnumArguments is not null)
         {
-            var kind = arguments["kind"]!.GetValue<string>();
-            if (kind is not ("search" or "bookmarks" or "likes"))
-                throw new RuntimeFailure("argument_required", "Invalid argument: x-fetch.kind must be search, bookmarks, or likes");
-            if (kind == "search" && !HasText("query"))
-                throw new RuntimeFailure("argument_required", "Missing argument: x-fetch.query");
-            if (kind is "bookmarks" or "likes" && !HasText("range"))
-                throw new RuntimeFailure("argument_required", "Missing argument: x-fetch.range");
+            foreach (var (argName, allowedValues) in capability.EnumArguments)
+            {
+                if (!arguments.TryGetPropertyValue(argName, out var node) || node is null)
+                    continue;
+                if (node is not JsonValue value || !value.TryGetValue<string>(out var actual) || !allowedValues.Contains(actual, StringComparer.Ordinal))
+                    throw new RuntimeFailure("argument_required", $"Invalid argument: {capability.CapabilityId}.{argName} must be one of: {string.Join(", ", allowedValues)}");
+            }
+        }
+
+        if (capability.ConditionalRequiredArguments is { Length: > 0 } conditionals)
+        {
+            foreach (var rule in conditionals)
+            {
+                if (arguments.TryGetPropertyValue(rule.Argument, out var node)
+                    && node is JsonValue value
+                    && value.TryGetValue<string>(out var actual)
+                    && rule.Values.Contains(actual, StringComparer.Ordinal))
+                {
+                    foreach (var req in rule.RequiredArguments)
+                    {
+                        if (!HasText(req))
+                            throw new RuntimeFailure("argument_required", $"Missing argument: {capability.CapabilityId}.{req}");
+                    }
+                }
+            }
         }
     }
 
-    public static bool AllowsRegisteredFetch(BotDefinition bot, string? capabilityId)
+    public bool AllowsRegisteredFetch(BotDefinition bot, string? capabilityId)
     {
-        if (string.IsNullOrWhiteSpace(capabilityId) || !bot.Capabilities.Contains(capabilityId)) return false;
-        var capability = BuiltInCapabilities.FirstOrDefault(item => item.CapabilityId == capabilityId);
+        if (string.IsNullOrWhiteSpace(capabilityId) || !bot.Capabilities.Contains(capabilityId, StringComparer.Ordinal)) return false;
+        var capability = Capabilities.FirstOrDefault(item => item.CapabilityId == capabilityId);
         return capability is not null && capability.Effect == CapabilityEffect.Read;
     }
+
+    public static bool AllowsRegisteredFetch(BotDefinition bot, string? capabilityId, BotCatalog? catalog) =>
+        catalog is not null
+            ? catalog.AllowsRegisteredFetch(bot, capabilityId)
+            : !string.IsNullOrWhiteSpace(capabilityId)
+              && bot.Capabilities.Contains(capabilityId, StringComparer.Ordinal)
+              && BuiltInCapabilities.Any(item => item.CapabilityId == capabilityId && item.Effect == CapabilityEffect.Read);
 
     public IReadOnlyList<ResourceDefinition> Readable(BotDefinition bot) =>
         Resources.Where(resource => bot.Resources.Contains(resource.ResourceId)).ToArray();
@@ -140,8 +205,87 @@ sealed class BotCatalog
             throw new RuntimeFailure("catalog_invalid", "Malformed catalog JSON: " + ex.Message);
         }
 
-        if (root.ContainsKey("capabilities"))
-            throw new RuntimeFailure("catalog_invalid", "Custom capabilities are not supported; choose from built-in capabilities.");
+        IReadOnlyList<CapabilityDefinition> capabilities = BuiltInCapabilities;
+        var usesCustomCapabilities = false;
+        if (root.TryGetPropertyValue("capabilities", out var capNode) && capNode is not null)
+        {
+            if (capNode is not JsonArray rawCaps || rawCaps.Count == 0)
+                throw new RuntimeFailure("catalog_invalid", "Catalog capabilities must be a non-empty array.");
+            var declared = new List<CapabilityDefinition>(rawCaps.Count);
+            var capIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var node in rawCaps)
+            {
+                var item = node as JsonObject ?? throw new RuntimeFailure("catalog_invalid", "Catalog capability entry must be an object.");
+                var capId = RequiredToken(item, "capability_id");
+                if (!capIds.Add(capId))
+                    throw new RuntimeFailure("catalog_invalid", "Duplicate capability_id: " + capId);
+                var effectRaw = RequiredStr(item, "effect");
+                var effect = effectRaw switch
+                {
+                    "read" => CapabilityEffect.Read,
+                    "write" => CapabilityEffect.Write,
+                    "reply" => CapabilityEffect.Reply,
+                    _ => throw new RuntimeFailure("catalog_invalid", $"Capability '{capId}' has invalid effect '{effectRaw}'. Expected read, write, or reply.")
+                };
+                var description = RequiredStr(item, "description");
+                var requiredArgs = OptionalStringArray(item, "required_arguments");
+                var allowedArgs = item.TryGetPropertyValue("allowed_arguments", out var allowedNode) && allowedNode is not null
+                    ? ToNonEmptyStringArray(allowedNode, "allowed_arguments")
+                    : null;
+                IReadOnlyDictionary<string, string[]>? enumArgs = null;
+                if (item.TryGetPropertyValue("enum_arguments", out var enumNode) && enumNode is not null)
+                {
+                    if (enumNode is not JsonObject enumObj)
+                        throw new RuntimeFailure("catalog_invalid", $"Capability '{capId}' enum_arguments must be an object.");
+                    var dict = new Dictionary<string, string[]>(StringComparer.Ordinal);
+                    foreach (var pair in enumObj)
+                    {
+                        var values = ToNonEmptyStringArray(pair.Value, $"enum_arguments.{pair.Key}");
+                        if (values.Length == 0)
+                            throw new RuntimeFailure("catalog_invalid", $"Capability '{capId}' enum_arguments.{pair.Key} must not be empty.");
+                        dict[pair.Key] = values;
+                    }
+                    enumArgs = dict;
+                }
+                ConditionalRequiredArgument[]? conditionalRules = null;
+                if (item.TryGetPropertyValue("conditional_required_arguments", out var condNode) && condNode is not null)
+                {
+                    if (condNode is not JsonArray condArr)
+                        throw new RuntimeFailure("catalog_invalid", $"Capability '{capId}' conditional_required_arguments must be an array.");
+                    var rules = new List<ConditionalRequiredArgument>(condArr.Count);
+                    foreach (var cItem in condArr)
+                    {
+                        var cObj = cItem as JsonObject ?? throw new RuntimeFailure("catalog_invalid", $"Capability '{capId}' conditional_required_arguments entry must be an object.");
+                        var argName = RequiredStr(cObj, "argument");
+                        var values = RequiredStringArray(cObj, "values");
+                        var reqs = RequiredStringArray(cObj, "required_arguments");
+                        if (values.Length == 0 || reqs.Length == 0)
+                            throw new RuntimeFailure("catalog_invalid", $"Capability '{capId}' conditional_required_arguments entries require non-empty values and required_arguments.");
+                        rules.Add(new ConditionalRequiredArgument(argName, values, reqs));
+                    }
+                    conditionalRules = rules.ToArray();
+                }
+                var allowedTriggers = item.TryGetPropertyValue("allowed_triggers", out var trigNode) && trigNode is not null
+                    ? ToNonEmptyStringArray(trigNode, "allowed_triggers")
+                    : null;
+                var dedupArgs = item.TryGetPropertyValue("dedup_arguments", out var dedupNode) && dedupNode is not null
+                    ? ToNonEmptyStringArray(dedupNode, "dedup_arguments")
+                    : null;
+
+                declared.Add(new CapabilityDefinition(
+                    capId,
+                    effect,
+                    requiredArgs,
+                    description,
+                    allowedArgs,
+                    enumArgs,
+                    conditionalRules,
+                    allowedTriggers,
+                    dedupArgs));
+            }
+            capabilities = declared.ToArray();
+            usesCustomCapabilities = true;
+        }
 
         var rawResources = RequiredArray(root, "resources");
         if (rawResources.Count == 0)
@@ -185,8 +329,8 @@ sealed class BotCatalog
             var botCapabilities = RequiredStringArray(item, "capabilities");
             foreach (var c in botCapabilities)
             {
-                if (BuiltInCapabilities.All(builtIn => builtIn.CapabilityId != c))
-                    throw new RuntimeFailure("catalog_invalid", $"Bot '{botId}' references unknown built-in capability '{c}'.");
+                if (capabilities.All(declared => declared.CapabilityId != c))
+                    throw new RuntimeFailure("catalog_invalid", $"Bot '{botId}' references unknown capability '{c}'.");
             }
             var descriptions = new Dictionary<string, string>(StringComparer.Ordinal);
             if (item.TryGetPropertyValue("capability_descriptions", out var descNode) && descNode is not null)
@@ -250,7 +394,7 @@ sealed class BotCatalog
             }
         }
 
-        return new BotCatalog(resources.ToArray(), bots.ToArray());
+        return new BotCatalog(resources.ToArray(), bots.ToArray(), capabilities, usesCustomCapabilities);
     }
 
     private static string RequiredStr(JsonObject obj, string name)
@@ -299,6 +443,13 @@ sealed class BotCatalog
         return ToStringArray(arr, name);
     }
 
+    private static string[] ToNonEmptyStringArray(JsonNode? node, string name)
+    {
+        if (node is not JsonArray arr)
+            throw new RuntimeFailure("catalog_invalid", $"Property '{name}' must be an array.");
+        return ToStringArray(arr, name);
+    }
+
     private static string[] ToStringArray(JsonArray arr, string name)
     {
         var list = new List<string>(arr.Count);
@@ -319,6 +470,8 @@ enum CapabilityEffect
     Reply
 }
 
+sealed record ConditionalRequiredArgument(string Argument, string[] Values, string[] RequiredArguments);
+
 sealed record ReferenceDirectory(string RelativePath, string[] Extensions);
 
 sealed record BotDefinition(
@@ -332,11 +485,28 @@ sealed record BotDefinition(
     string[] ReferenceFiles,
     ReferenceDirectory[] ReferenceDirectories)
 {
-    // 追記先を固定した操作は、本人チャットを識別できるOutreachのときだけ提示・受理する。
     public string[] AllowedCapabilities(string? trigger = null) =>
         trigger == "chat" ? Capabilities : Capabilities.Where(id => id != "notion-append").ToArray();
+
+    public string[] AllowedCapabilities(BotCatalog catalog, string? trigger = null) =>
+        Capabilities.Where(id =>
+        {
+            if (!catalog.TryGetCapability(id, out var cap) || cap is null) return false;
+            if (cap.AllowedTriggers is null) return true;
+            if (string.IsNullOrWhiteSpace(trigger)) return false;
+            return cap.AllowedTriggers.Contains(trigger, StringComparer.Ordinal);
+        }).ToArray();
 }
 
 sealed record ResourceDefinition(string ResourceId, string RelativePath, string[] Writers, bool MergeChatUpdates = false);
 
-sealed record CapabilityDefinition(string CapabilityId, CapabilityEffect Effect, string[] RequiredArguments, string PromptDescription);
+sealed record CapabilityDefinition(
+    string CapabilityId,
+    CapabilityEffect Effect,
+    string[] RequiredArguments,
+    string PromptDescription,
+    string[]? AllowedArguments = null,
+    IReadOnlyDictionary<string, string[]>? EnumArguments = null,
+    ConditionalRequiredArgument[]? ConditionalRequiredArguments = null,
+    string[]? AllowedTriggers = null,
+    string[]? DedupArguments = null);

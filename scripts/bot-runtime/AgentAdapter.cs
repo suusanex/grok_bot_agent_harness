@@ -240,8 +240,8 @@ static class AgentAdapter
         var resources = catalog.Readable(bot);
         var memoryFiles = string.Join(" と ", resources.Select(r => r.ResourceId + ".md"));
         var resourceIds = string.Join(" か ", resources.Select(r => r.ResourceId));
-        var capabilityIds = string.Join("、", bot.AllowedCapabilities());
-        var readCapability = bot.Capabilities.FirstOrDefault(c => BotCatalog.AllowsRegisteredFetch(bot, c));
+        var capabilityIds = string.Join("、", bot.AllowedCapabilities(catalog));
+        var readCapability = bot.Capabilities.FirstOrDefault(c => catalog.AllowsRegisteredFetch(bot, c));
         var argumentRules = bot.Capabilities.Select(cap => cap switch
         {
             "notion-fetch" => "notion-fetch には target が要る。",

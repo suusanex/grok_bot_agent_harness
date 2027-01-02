@@ -51,7 +51,8 @@ Bot-specific definitions, roles, memory, and operational history stay in your pr
 - **Git-backed state and memory persistence**: Tracks raw intake payloads, agent decisions, memory file diffs, operation results, and delivery records as Git commits, with conflict detection (`premise_changed`) and idempotent re-publication (`publish` / `recover-publication`).
 - **Agent-led investigation and reasoning**: The backend chooses sources, tools and attempts under its own permissions. The catalog defines operations the caller can perform, not an allowlist for the agent.
 - **Separation via external catalog (`bots/catalog.json`)**: Declare per-bot subsets of the 5 built-in capabilities, memory resources, reference files, and capability description overrides without modifying the shared runtime.
-- **Two integration paths**:
+- **Three integration paths**:
+  - **Direct collaboration path (`bot` / `agent` + `Render-DotDirectApply.ps1`)**: On-demand CLI invoked from a connected PC via [Agent Facade CLI](https://github.com/suusanex/codex_agent_facade) without resident polling or gateway dependency; supports declarative capabilities, execution config (`primary` / `secondary`), one-time handoff on an explicit usage-limit failure, including after operations, and structured stop reporting.
   - **Outreach path (`start` / `result` / `publish`)**: Standard CLI flow via Grok CLI / Grok Build or OpenClaw Gateway.
   - **Dot file-exchange path (`dot-exchange` + `Render-DotApply.ps1`)**: A resident host for Business Dot communicating over shared `request.json` / `result-<opId>.json` files, paired with a setup prompt renderer.
 
@@ -81,6 +82,7 @@ pwsh -File scripts/Render-DotApply.ps1 -ParametersPath samples/dot-exchange-demo
 dotnet run --file scripts/Run-BotRuntime.cs -- --self-test
 dotnet run --file scripts/Run-BotRuntime.cs -- --outreach-self-test
 dotnet run --file scripts/Run-BotRuntime.cs -- --dot-exchange-self-test
+dotnet run --file scripts/Run-BotRuntime.cs -- --collab-self-test
 ```
 
 ## Integrating into a Private Consumer Repo (Git Submodule)
@@ -100,8 +102,10 @@ In your consumer repository, prepare:
 
 ```powershell
 dotnet publish harness/scripts/Run-BotRuntime.cs -p:PublishAot=false --no-self-contained -o scripts/bin/dot-runtime
+dotnet publish harness/scripts/Run-BotRuntime.cs -c Release -r win-x64 --self-contained true -p:PublishAot=false -o scripts/bin/direct-runtime
 dotnet publish harness/scripts/Run-BotRuntimeTray.cs -o scripts/bin/dot-runtime-tray
 pwsh -File harness/scripts/Render-DotApply.ps1 -ParametersPath bots/dot-exchange-params.json
+pwsh -File harness/scripts/Render-DotDirectApply.ps1 -ParametersPath bots/dot-direct-params.json
 ```
 
 To run `dot-exchange` from the Windows system tray without a console window (requires Windows 10/11 with Windows App Runtime 2.x):

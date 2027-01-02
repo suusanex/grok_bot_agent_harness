@@ -38,40 +38,59 @@ static class ExternalEffects
         }
     }
 
-    public static string Key(string kind, JsonObject args)
+    public static string Key(string kind, JsonObject args, BotCatalog? catalog = null)
     {
         string Text(string name) => JsonHelp.RequiredString(args, name).ReplaceLineEndings("\n").Trim();
+        if (kind == "hatena-save")
+        {
+            return Uri.TryCreate(Text("url"), UriKind.Absolute, out var url)
+                ? url.AbsoluteUri : throw new RuntimeFailure("decision", "Expected article URL");
+        }
+        if (catalog is not null && catalog.TryGetCapability(kind, out var cap) && cap?.DedupArguments is { Length: > 0 } dedupArgs)
+        {
+            if (dedupArgs.Length == 1)
+                return Text(dedupArgs[0]);
+            var values = new JsonArray();
+            foreach (var argName in dedupArgs)
+                values.Add(JsonValue.Create(Text(argName)));
+            return values.ToJsonString();
+        }
         return kind switch
         {
             "notion-append" => Text("body"),
             "notion-question" => new JsonArray(Text("target"), Text("question")).ToJsonString(),
-            "hatena-save" => Uri.TryCreate(Text("url"), UriKind.Absolute, out var url)
-                ? url.AbsoluteUri : throw new RuntimeFailure("decision", "Expected article URL"),
             _ => Canonicalize(args).ToJsonString()
         };
     }
 
-    public static JsonObject? FindDuplicate(JsonArray effects, string kind, JsonObject args)
+    public static JsonObject? FindDuplicate(JsonArray effects, string kind, JsonObject args, BotCatalog? catalog = null)
     {
-        var key = Key(kind, args);
+        var key = Key(kind, args, catalog);
         return effects.OfType<JsonObject>().FirstOrDefault(effect =>
             effect["kind"]?.ToString() == kind &&
             effect["status"]?.ToString() is "succeeded" or "unknown" &&
-            Key(kind, JsonHelp.RequiredObject(effect, "arguments")) == key);
+            Key(kind, JsonHelp.RequiredObject(effect, "arguments"), catalog) == key);
     }
 
-    public static JsonObject? Duplicate(JsonArray effects, JsonObject? operation)
+    public static bool IsTrackedEffect(string capabilityId, BotCatalog? catalog = null)
+    {
+        if (catalog is not null && catalog.TryGetCapability(capabilityId, out var cap) && cap is not null)
+            return cap.Effect is CapabilityEffect.Write or CapabilityEffect.Reply;
+        return BotCatalog.IsRegisteredWrite(capabilityId) || capabilityId == "native-reply";
+    }
+
+    public static JsonObject? Duplicate(JsonArray effects, JsonObject? operation, BotCatalog? catalog = null)
     {
         if (operation is null) return null;
         var kind = JsonHelp.RequiredString(operation, "capability_id");
-        if (!BotCatalog.IsRegisteredWrite(kind) && kind != "native-reply") return null;
-        return FindDuplicate(effects, kind, JsonHelp.RequiredObject(operation, "arguments"));
+        if (!IsTrackedEffect(kind, catalog)) return null;
+        return FindDuplicate(effects, kind, JsonHelp.RequiredObject(operation, "arguments"), catalog);
     }
 
-    public static void RecordReceipt(JsonArray effects, JsonObject operation, JsonObject receipt, int step)
+    public static void RecordReceipt(JsonArray effects, JsonObject operation, JsonObject receipt, int step, BotCatalog? catalog = null, string? evidenceFile = null)
     {
         var kind = JsonHelp.RequiredString(operation, "capability_id");
-        if (!BotCatalog.IsRegisteredWrite(kind) && kind != "native-reply") return;
+        if (!IsTrackedEffect(kind, catalog)) return;
         effects.Add((JsonNode)new JsonObject
         {
             ["source"] = "runtime",
@@ -79,16 +98,15 @@ static class ExternalEffects
             ["arguments"] = operation["arguments"]!.DeepClone(),
             ["status"] = receipt["status"]!.DeepClone(),
             ["operation_id"] = receipt["operation_id"]!.DeepClone(),
-            ["evidence"] = $"result-{step}.json"
+            ["evidence"] = evidenceFile ?? $"result-{step}.json"
         });
     }
 
-    public static void RecordAgentEffect(JsonArray effects, int turn, string kind, JsonObject args, string status, string evidence)
+    public static void RecordAgentEffect(JsonArray effects, int turn, string kind, JsonObject args, string status, string evidence, BotCatalog? catalog = null)
     {
-        if (status is not ("succeeded" or "unknown" or "failed" or "unavailable"))
-            throw new RuntimeFailure("decision", "Invalid external effect status: " + status);
-        _ = Key(kind, args);
-        if (FindDuplicate(effects, kind, args) is JsonObject existing)
+        ValidateAgentEffectStatus(status);
+        _ = Key(kind, args, catalog);
+        if (FindDuplicate(effects, kind, args, catalog) is JsonObject existing)
         {
             var prevStatus = existing["status"]?.ToString() ?? "unknown";
             var prevOp = existing["operation_id"]?.ToString();
@@ -96,6 +114,12 @@ static class ExternalEffects
             throw new RuntimeFailure("duplicate_effect",
                 $"Duplicate external effect for '{kind}': already recorded with status '{prevStatus}'{suffix}.");
         }
+        AppendAgentEffect(effects, turn, kind, args, status, evidence);
+    }
+
+    public static void AppendAgentEffect(JsonArray effects, int turn, string kind, JsonObject args, string status, string evidence)
+    {
+        ValidateAgentEffectStatus(status);
         effects.Add((JsonNode)new JsonObject
         {
             ["source"] = "agent",
@@ -105,6 +129,12 @@ static class ExternalEffects
             ["status"] = status,
             ["evidence"] = evidence
         });
+    }
+
+    private static void ValidateAgentEffectStatus(string status)
+    {
+        if (status is not ("succeeded" or "unknown" or "failed" or "unavailable"))
+            throw new RuntimeFailure("decision", "Invalid external effect status: " + status);
     }
 }
 
@@ -191,7 +221,9 @@ static class Outreach
             }
             string? deliveryStatus = null;
             string? deliveryReference = null;
-            if (step > 0 && operation?["capability_id"]?.GetValue<string>() == "native-reply")
+            var inspectCapId = operation?["capability_id"]?.GetValue<string>();
+            if (step > 0 && !string.IsNullOrWhiteSpace(inspectCapId)
+                && (string.Equals(inspectCapId, "native-reply", StringComparison.Ordinal) || TryIsReplyFromSavedCatalog(dir, inspectCapId)))
             {
                 var receiptPath = Path.Combine(dir, $"receipt-{step}.json");
                 if (File.Exists(receiptPath))
@@ -369,7 +401,7 @@ static class Outreach
         return (writes, bases, merges);
     }
 
-    public static async Task<JsonObject> RecordEffectAsync(Dictionary<string, string> flags)
+    public static async Task<JsonObject> RecordEffectAsync(Dictionary<string, string> flags, BotCatalog? catalog = null)
     {
         var root = Path.GetFullPath(NeedFlag(flags, "data-root"));
         var eventId = NeedEventIdFlag(flags);
@@ -394,9 +426,10 @@ static class Outreach
                 throw new RuntimeFailure("invalid_state", "Event is not in an active uncommitted judging turn.");
             if (state["turn_token"]?.GetValue<string>() != turnToken)
                 throw new RuntimeFailure("invalid_turn_token", "Turn token does not match the active turn.");
+            var resolvedCatalog = catalog ?? ResolveCatalogForState(flags, state);
             var turn = state["turn"]?.GetValue<int>() ?? 1;
             var effects = (JsonArray)(state["effects"] ??= new JsonArray());
-            ExternalEffects.RecordAgentEffect(effects, turn, kind, args, status, evidence);
+            ExternalEffects.RecordAgentEffect(effects, turn, kind, args, status, evidence, resolvedCatalog);
             SaveState(dir, state);
             return new JsonObject
             {
@@ -443,7 +476,7 @@ static class Outreach
             resolvedCatalog = catalog ?? ResolveCatalogForState(flags, state);
             bot = resolvedCatalog.GetBot(JsonHelp.RequiredString(state, "bot_id"));
             var trigger = state["trigger"]?.GetValue<string>();
-            var allowed = bot.AllowedCapabilities(trigger);
+            var allowed = bot.AllowedCapabilities(resolvedCatalog, trigger);
             var parsedNode = JsonNode.Parse(File.ReadAllText(opsFile))
                 ?? throw new RuntimeFailure("decision", "Expected a JSON array of operations.");
             operations = parsedNode as JsonArray
@@ -461,25 +494,26 @@ static class Outreach
                 var args = JsonHelp.RequiredObject(opObj, "arguments");
                 if (!allowed.Contains(cap))
                     throw new RuntimeFailure("capability", "Unexpected capability: " + cap);
-                if (cap == "native-reply" && operations.Count != 1)
-                    throw new RuntimeFailure("decision", "native-reply cannot be batched with other operations; request preceding operations first and issue native-reply after verifying their results.");
+                var capDef = resolvedCatalog.GetDeclaredCapability(cap);
+                if (capDef.Effect == CapabilityEffect.Reply && operations.Count != 1)
+                    throw new RuntimeFailure("decision", $"{cap} cannot be batched with other operations; request preceding operations first and issue reply after verifying their results.");
                 bool HasText(string key) => args[key] is JsonValue v && v.TryGetValue<string>(out var t) && !string.IsNullOrWhiteSpace(t);
                 if (cap == "notion-question" && (!HasText("target") || !HasText("question")))
                     throw new RuntimeFailure("decision", "Expected notion-question target and question text");
                 if (cap == "notion-append" && !HasText("body"))
                     throw new RuntimeFailure("decision", "Expected non-empty notion-append body");
-                BotCatalog.ValidateArguments(BotCatalog.GetCapability(cap), args);
+                BotCatalog.ValidateArguments(capDef, args);
 
-                var dup = ExternalEffects.Duplicate(effects, opObj);
+                var dup = ExternalEffects.Duplicate(effects, opObj, resolvedCatalog);
                 if (dup != null)
                 {
                     var prevStatus = dup["status"]?.ToString() ?? "unknown";
                     throw new RuntimeFailure("duplicate_effect",
                         $"Operation {i} ('{cap}') duplicates an already recorded external effect (status='{prevStatus}').");
                 }
-                if (BotCatalog.IsRegisteredWrite(cap) || cap == "native-reply")
+                if (ExternalEffects.IsTrackedEffect(cap, resolvedCatalog))
                 {
-                    var dedupToken = cap + "\0" + ExternalEffects.Key(cap, args);
+                    var dedupToken = cap + "\0" + ExternalEffects.Key(cap, args, resolvedCatalog);
                     if (!batchWriteKeys.Add(dedupToken))
                         throw new RuntimeFailure("duplicate_effect", $"Duplicate write operation '{cap}' within the same batch.");
                 }
@@ -741,7 +775,7 @@ static class Outreach
             var revision = JsonHelp.OptionalString(state, "turn_revision") ?? await publisher.SnapshotAsync();
 
             if (submission["confirmation"] is JsonObject confirmation && bot.Outreach && state["trigger"]?.ToString() == "chat")
-                await RecordAcknowledgementAsync(confirmation, state["reply_to"]?.ToString(), bot.BotId, id, input, cache, revision, prefix, writes, bases);
+                await RecordAcknowledgementAsync(confirmation, state["reply_to"]?.ToString(), bot.BotId, id, input, cache, revision, prefix, writes, bases, catalog);
 
             var currentStep = state["step"]?.GetValue<int>() ?? 0;
             if (turnKind == "complete")
@@ -779,7 +813,7 @@ static class Outreach
                 writes[prefix + $"decision-{opStep}.json"] = new JsonObject
                 {
                     ["turn"] = turn,
-                    ["outcome"] = cap == "native-reply" ? "notify" : "operation",
+                    ["outcome"] = catalog.IsReplyCapability(cap) ? "notify" : "operation",
                     ["reason"] = reason,
                     ["operation"] = opObj.DeepClone()
                 }.ToJsonString();
@@ -797,7 +831,8 @@ static class Outreach
                 }).ToArray())
             }.ToJsonString();
 
-            var replyItem = assigned.FirstOrDefault(item => item.Op["capability_id"]?.GetValue<string>() == "native-reply");
+            var replyItem = assigned.FirstOrDefault(item =>
+                item.Op["capability_id"]?.GetValue<string>() is string cid && catalog.IsReplyCapability(cid));
             if (replyItem.Op is not null && bot.Outreach)
             {
                 var owners = new[] { bot.BotId }.Concat(bot.PeerBots).Distinct(StringComparer.Ordinal);
@@ -830,7 +865,7 @@ static class Outreach
             state["step"] = first.Step;
             state["operation_id"] = first.OpId;
             state["operation"] = first.Op.DeepClone();
-            state["outcome"] = assigned.Count == 1 && firstCap == "native-reply" ? "notify" : "operation";
+            state["outcome"] = assigned.Count == 1 && catalog.IsReplyCapability(firstCap) ? "notify" : "operation";
             state["pending_operations"] = new JsonArray(assigned.Skip(1).Select(item => (JsonNode)new JsonObject
             {
                 ["step"] = item.Step,
@@ -868,7 +903,7 @@ static class Outreach
             var input = File.ReadAllText(Path.Combine(dir, "input.txt"));
             var resources = catalog.Readable(bot);
             var role = $"bots/{bot.BotId}/role.md";
-            var allowed = bot.AllowedCapabilities(state["trigger"]?.ToString());
+            var allowed = bot.AllowedCapabilities(catalog, state["trigger"]?.ToString());
             var capabilityGuides = string.Join("\n", allowed.Select(capId => $"- {capId}: {catalog.DescribeCapability(bot, capId)}"));
             var cli = AgentAdapter.BuildRuntimeCommand();
             var gateway = state["backend"]?.ToString() == "openclaw";
@@ -1115,12 +1150,12 @@ static class Outreach
 
         File.WriteAllText(Path.Combine(dir, $"receipt-{currentStep}.json"), JsonHelp.Write(receipt));
         var operation = (JsonObject)state["operation"]!;
-        var reply = operation["capability_id"]!.ToString() == "native-reply";
+        var reply = catalog.IsReplyCapability(operation["capability_id"]!.ToString());
         if (!reply && status == "prepared")
             throw new RuntimeFailure("result", "Prepared is a reply status");
 
         var recorded = (JsonArray)(state["effects"] ??= new JsonArray());
-        ExternalEffects.RecordReceipt(recorded, operation, receipt, currentStep);
+        ExternalEffects.RecordReceipt(recorded, operation, receipt, currentStep, catalog);
 
         var staged = (JsonArray)(state["staged_results"] ??= new JsonArray());
         var resultRelPath = prefix + $"result-{currentStep}.json";
@@ -1168,7 +1203,7 @@ static class Outreach
             var nextStep = nextEntry["step"]!.GetValue<int>();
             var nextOpId = JsonHelp.RequiredString(nextEntry, "operation_id");
             var nextOp = JsonHelp.RequiredObject(nextEntry, "operation");
-            var duplicate = ExternalEffects.Duplicate(recorded, nextOp);
+            var duplicate = ExternalEffects.Duplicate(recorded, nextOp, catalog);
             if (duplicate != null)
             {
                 var dupJson = new JsonObject
@@ -1194,7 +1229,7 @@ static class Outreach
             state["step"] = nextStep;
             state["operation_id"] = nextOpId;
             state["operation"] = nextOp.DeepClone();
-            state["outcome"] = nextCap == "native-reply" ? "notify" : "operation";
+            state["outcome"] = catalog.IsReplyCapability(nextCap) ? "notify" : "operation";
             Save("waiting");
             return new JsonObject
             {
@@ -1224,8 +1259,25 @@ static class Outreach
         return await Prepare(batchWrites, new Dictionary<string, string>(StringComparer.Ordinal), null, "think", $"result-{currentStep}");
     }
 
+    private static bool TryIsReplyFromSavedCatalog(string eventDir, string capabilityId)
+    {
+        var statePath = Path.Combine(eventDir, "state.json");
+        if (!File.Exists(statePath)) return false;
+        try
+        {
+            var state = JsonHelp.ParseObject(File.ReadAllText(statePath));
+            var catPath = JsonHelp.OptionalString(state, "catalog_path");
+            if (string.IsNullOrWhiteSpace(catPath) || !File.Exists(catPath)) return false;
+            return BotCatalog.Load(catPath).IsReplyCapability(capabilityId);
+        }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or RuntimeFailure)
+        {
+            return false;
+        }
+    }
+
     private static async Task RecordAcknowledgementAsync(JsonObject evidence, string? replyTo, string bot, string currentEvent,
-        string input, string cache, string revision, string sourcePrefix, Dictionary<string, string> writes, Dictionary<string, string> bases)
+        string input, string cache, string revision, string sourcePrefix, Dictionary<string, string> writes, Dictionary<string, string> bases, BotCatalog catalog)
     {
         var operation = evidence["operation_id"]?.ToString() ?? "";
         var match = Regex.Match(operation, @"\A(event-[a-f0-9]{64})-([1-9][0-9]*)\z");
@@ -1245,7 +1297,8 @@ static class Outreach
         var receipt = JsonHelp.ParseObject(resultText);
         var action = JsonHelp.ParseObject(decisionText)["operation"];
         if (receipt["operation_id"]?.ToString() != operation || receipt["status"]?.ToString() != "prepared"
-            || action?["capability_id"]?.ToString() != "native-reply") return;
+            || action?["capability_id"]?.ToString() is not string actionCap
+            || !catalog.IsReplyCapability(actionCap)) return;
         var body = action["arguments"]!["body"]!.ToString();
         var quote = evidence["source_quote"]?.ToString();
         var excerpt = evidence["body_quote"]?.ToString();

@@ -714,13 +714,25 @@ static class RuntimeSelfTest
             var customCapsPath = Path.Combine(root, "custom-caps.json");
             await File.WriteAllTextAsync(customCapsPath, """
                 {
-                  "capabilities": [{ "capability_id": "custom", "effect": "read" }],
+                  "capabilities": [{ "capability_id": "custom", "effect": "read", "description": "Custom read", "required_arguments": ["target"] }],
                   "resources": [{ "resource_id": "r1", "path": "bots/b1/state.md", "writers": ["b1"] }],
-                  "bots": [{ "bot_id": "b1", "outreach": false, "resources": ["r1"], "capabilities": ["native-reply"] }]
+                  "bots": [{ "bot_id": "b1", "outreach": false, "resources": ["r1"], "capabilities": ["custom"] }]
                 }
                 """, Utf8);
-            Expect((await ThrowsAsync(() => { BotCatalog.Load(customCapsPath); return Task.CompletedTask; })).Code == "catalog_invalid",
-                "custom top-level capabilities array should be rejected");
+            var customCatalog = BotCatalog.Load(customCapsPath);
+            Expect(customCatalog.UsesCustomCapabilities && customCatalog.AllowsRegisteredFetch(customCatalog.GetBot("b1"), "custom"),
+                "valid top-level custom capabilities array should load");
+
+            var invalidCustomCapsPath = Path.Combine(root, "invalid-custom-caps.json");
+            await File.WriteAllTextAsync(invalidCustomCapsPath, """
+                {
+                  "capabilities": [{ "capability_id": "custom", "effect": "read" }],
+                  "resources": [{ "resource_id": "r1", "path": "bots/b1/state.md", "writers": ["b1"] }],
+                  "bots": [{ "bot_id": "b1", "outreach": false, "resources": ["r1"], "capabilities": ["custom"] }]
+                }
+                """, Utf8);
+            Expect((await ThrowsAsync(() => { BotCatalog.Load(invalidCustomCapsPath); return Task.CompletedTask; })).Code == "catalog_invalid",
+                "custom capability missing required fields should be rejected");
 
             var unknownCapPath = Path.Combine(root, "unknown-cap.json");
             await File.WriteAllTextAsync(unknownCapPath, """
